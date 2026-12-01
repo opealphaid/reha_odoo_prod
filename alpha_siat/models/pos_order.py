@@ -224,10 +224,19 @@ class PosOrder(models.Model):
         _generar_xml_factura_siat() se disparaba desde create()/write() antes
         de que el account.move existiera o estuviera posteado.
         """
+        # generate_pdf=False: el core (point_of_sale/models/pos_order.py,
+        # _generate_pos_order_invoice, "if self.env.context.get('generate_pdf',
+        # True): new_move._generate_and_send()") deja de generar el PDF nativo
+        # (wkhtmltopdf, sin CUF ni QR) y de enviarlo por correo al cliente. La
+        # factura se sigue creando, publicando y conciliando igual. Mismo
+        # mecanismo que usan l10n_my_edi_pos y l10n_es_pos. Desde Contabilidad
+        # la factura se imprime/envía a mano como siempre.
         # TEMPORAL: solo para capturar el traceback exacto del error nativo
         # "You can only reconcile posted entries." Revertir una vez conseguido.
         try:
-            result = super()._generate_pos_order_invoice(*args, **kwargs)
+            result = super(
+                PosOrder, self.with_context(generate_pdf=False)
+            )._generate_pos_order_invoice(*args, **kwargs)
         except Exception:
             _logger.error("TRACEBACK COMPLETO DEL ERROR NATIVO:\n%s", traceback.format_exc())
             raise

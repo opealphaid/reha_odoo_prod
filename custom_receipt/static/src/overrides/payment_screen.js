@@ -71,4 +71,13 @@ patch(PaymentScreen.prototype, {
         // tenga que hacer clic en "Validar" manualmente.
         await this.validateOrder(false);
     },
+
+    // No descargar el PDF nativo de la factura al terminar la venta: no es la
+    // factura SIAT (sin CUF ni QR). Gancho previsto por Odoo 18 para esto
+    // (point_of_sale/.../payment_screen.js, shouldDownloadInvoice, usado en
+    // _finalizeValidation). La marca "Factura" (to_invoice) no cambia: la
+    // factura se crea y se envía al SIAT en el servidor igual que antes.
+    shouldDownloadInvoice() {
+        return false;
+    },
 });
