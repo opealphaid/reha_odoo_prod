@@ -5,6 +5,8 @@ import logging
 from odoo import models, fields, api
 from odoo.exceptions import UserError
 
+from .siat_fechas import ahora_utc, formato_bolivia
+
 _logger = logging.getLogger(__name__)
 
 class SiatCuis(models.Model):
@@ -17,7 +19,12 @@ class SiatCuis(models.Model):
     codigo_punto_venta = fields.Integer(required=True, index=True)
     modalidad = fields.Selection([('1','Electrónica'),('2','Computarizada')], required=True, index=True)
     cuis = fields.Char("CUIS", required=True, index=True)
-    fecha_vigencia = fields.Datetime("Fecha Vigencia", required=True)
+    # fechaVigencia del SIAT = momento exacto en que VENCE el CUIS. Se guarda
+    # en UTC naive (ver siat_client.call_cuis / siat_fechas).
+    fecha_vigencia = fields.Datetime(
+        "Fecha Vigencia", required=True,
+        help="Momento exacto en que vence el CUIS según el SIAT (fechaVigencia). "
+             "Se guarda en UTC; la pantalla lo muestra en la zona horaria del usuario.")
     mensajes = fields.Text()
     raw_response = fields.Text(string="Raw Response")
     state = fields.Selection([('valid','Válido'),('expired','Expirado'),('error','Error')], default='valid', index=True)
@@ -27,6 +34,58 @@ class SiatCuis(models.Model):
         ('uniq_cuis','UNIQUE(company_id,codigo_sucursal,codigo_punto_venta,modalidad,cuis)',
          'The same CUIS should not be stored twice for the same combination')
     ]
+
+    # ------------------------------------------------------------------
+    # Criterio ÚNICO de vigencia (solo lectura: nunca escribe ni llama al SIAT)
+    # ------------------------------------------------------------------
+    @api.model
+    def _get_vigente(self, company, sucursal, modalidad=None):
+        """CUIS vigente de la compañía + sucursal/PDV + modalidad.
+
+        Vigente ⇔ state='valid', no archivado y ahora (UTC) < fecha_vigencia
+        (UTC). Devuelve el más reciente o un recordset vacío. NO escribe nada.
+        """
+        cufd_model = self.env['alpha.siat.cufd']
+        modalidad = cufd_model._resolver_modalidad(company, modalidad)
+        if not modalidad:
+            return self.browse()
+        return self.search(
+            cufd_model._dominio_sucursal(company, sucursal, modalidad)
+            + [('fecha_vigencia', '>', ahora_utc())],
+            order='fecha_vigencia desc', limit=1)
+
+    @api.model
+    def _get_vigente_o_error(self, company, sucursal, modalidad=None):
+        """Como _get_vigente, pero lanza UserError con un mensaje claro."""
+        rec = self._get_vigente(company, sucursal, modalidad)
+        if rec:
+            return rec
+        cufd_model = self.env['alpha.siat.cufd']
+        modalidad = cufd_model._resolver_modalidad(company, modalidad)
+        ultimo = self.search(
+            cufd_model._dominio_sucursal(company, sucursal, modalidad),
+            order='fecha_vigencia desc', limit=1) if modalidad else self.browse()
+        if ultimo:
+            detalle = "venció el %s, hora de Bolivia" % formato_bolivia(ultimo.fecha_vigencia)
+        else:
+            detalle = "no tiene ningún CUIS generado"
+        raise UserError(
+            "No hay CUIS vigente para la sucursal %s (%s).\n\n"
+            "Obtenga un nuevo CUIS en SIAT Bolivia > Sucursales > %s > botón "
+            "'Obtener CUIS' antes de facturar." % (sucursal.display_name, detalle, sucursal.display_name)
+        )
+
+    @api.model
+    def _marcar_vencidos(self):
+        """Pasa a 'expired' los CUIS 'valid' cuya vigencia ya pasó. Solo lo
+        llama el cron, nunca una venta."""
+        vencidos = self.search([
+            ('state', '=', 'valid'),
+            ('fecha_vigencia', '<=', ahora_utc()),
+        ])
+        if vencidos:
+            vencidos.write({'state': 'expired'})
+        return vencidos
 
     @api.model
     def _mark_existing_as_archived(self, company_id, sucursal, punto, modalidad):
@@ -63,6 +122,9 @@ class SiatCuis(models.Model):
 
     @api.model
     def get_or_fetch_cuis(self, company, sucursal=None, codigo_modalidad=None, safety_minutes=5):
+        """Devuelve el CUIS vigente o pide uno nuevo al SIAT. SOLO para el
+        cron, las acciones manuales y la anulación: una venta NUNCA debe
+        usarlo (usa _get_vigente / _get_vigente_o_error)."""
         if isinstance(company, (int,)):
             company = self.env['res.company'].browse(company)
         if not company or not company.exists():
@@ -82,22 +144,11 @@ class SiatCuis(models.Model):
         codigo_punto_venta = int(sucursal.codigo_punto_venta or 0)
         self._validate_before_request(company, config, modalidad)
         safety_delta = timedelta(minutes=int(safety_minutes))
-        now_dt = fields.Datetime.now()
-        rec = self.search([
-            ('company_id', '=', company.id),
-            ('codigo_sucursal', '=', codigo_sucursal),
-            ('codigo_punto_venta', '=', codigo_punto_venta),
-            ('modalidad', '=', modalidad),
-            ('state', '=', 'valid'),
-            ('archived', '=', False),
-        ], order='fecha_vigencia desc', limit=1)
-
-        if rec:
-            fv = rec.fecha_vigencia
-            if fv and fv > (now_dt + safety_delta):
-                return rec.cuis
-            else:
-                rec.write({'state': 'expired', 'archived': True})
+        rec = self._get_vigente(company, sucursal, modalidad)
+        if rec and rec.fecha_vigencia > (ahora_utc() + safety_delta):
+            return rec.cuis
+        # Por vencer (o sin vigente): se pide uno nuevo; el anterior se
+        # archiva abajo (_mark_existing_as_archived) solo si el SIAT responde.
         client = self.env['alpha.siat.client'].sudo()
         resp = client.call_cuis(company, config, sucursal)
         if not resp or resp.get('error'):
@@ -108,7 +159,7 @@ class SiatCuis(models.Model):
                     'codigo_punto_venta': codigo_punto_venta,
                     'modalidad': modalidad,
                     'cuis': resp.get('codigo') if resp and resp.get('codigo') else '',
-                    'fecha_vigencia': fields.Datetime.now(),
+                    'fecha_vigencia': ahora_utc(),
                     'mensajes': (resp.get('mensajes') if resp else 'No response from service') or '',
                     'raw_response': (resp.get('raw') if resp else '') or '',
                     'state': 'error',
@@ -124,11 +175,14 @@ class SiatCuis(models.Model):
             'codigo_punto_venta': codigo_punto_venta,
             'modalidad': modalidad,
             'cuis': resp['codigo'],
-            'fecha_vigencia': resp.get('vigencia') or fields.Datetime.now(),
+            # UTC naive; call_cuis devuelve error si no hay fechaVigencia válida
+            'fecha_vigencia': resp['vigencia'],
             'mensajes': resp.get('mensajes') or '',
             'raw_response': json.dumps(resp.get('raw') or resp),
             'state': 'valid',
             'archived': False,
         }
         new = self.create(new_vals)
+        _logger.info("Nuevo CUIS para %s / %s: vence %s (hora de Bolivia)",
+                     company.name, sucursal.name, formato_bolivia(new.fecha_vigencia))
         return new.cuis

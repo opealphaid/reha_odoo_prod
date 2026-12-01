@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'POS Custom Receipt - Reha',
-    'version': '18.0.1.0.3',
+    'version': '18.0.1.0.5',
     'category': 'Point of Sale',
     'summary': 'Personalización del recibo POS con QR',
     'author': 'Alpha Systems S.R.L.',
@@ -15,6 +15,7 @@
         'point_of_sale._assets_pos': [
             'custom_receipt/static/src/xml/receipt.xml',
             'custom_receipt/static/src/js/receipt.js',
+            'custom_receipt/static/src/js/pos_timing.js',
             'custom_receipt/static/src/css/receipt_print.css',
 
             'custom_receipt/static/src/popups/image_popup.js',

@@ -3,7 +3,15 @@ import logging
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
+# Medición [POS-TIMING] (alpha_siat, dependencia de este módulo)
+from odoo.addons.alpha_siat.models.pos_timing import medir
+
 _logger = logging.getLogger(__name__)
+
+# Contexto: ids de órdenes cuyo control de reservas ya corrió (con FOR UPDATE)
+# en _process_saved_order de ESTA transacción. action_pos_order_paid, que el
+# core llama justo después dentro de super(), no lo repite para esas órdenes.
+REHALIFE_CHECKED_CTX = 'rehalife_reservations_checked_order_ids'
 
 # Pagos anticipados, Fase 2. Una reserva está "cobrada en otra orden" solo si
 # esa orden ya se pagó. Un borrador abandonado en otra caja no la bloquea; dos
@@ -450,18 +458,30 @@ class PosOrder(models.Model):
         # sync_from_ui, revierte toda la transacción y el POS muestra el
         # mensaje sin guardar la orden.
         if not draft:
-            self._rehalife_check_before_paid()
+            with medir(self.env, 'reservas', self):
+                self._rehalife_check_before_paid()
+            # Las filas quedan bloqueadas (FOR UPDATE) hasta el fin de esta
+            # transacción y las líneas no cambian entre este punto y
+            # action_pos_order_paid (lo llama el core dentro de super()), así
+            # que ahí no hace falta repetir el control para ESTA orden.
+            checked = tuple(self.env.context.get(REHALIFE_CHECKED_CTX) or ()) + tuple(self.ids)
+            return super(PosOrder, self.with_context(**{REHALIFE_CHECKED_CTX: checked}))._process_saved_order(draft)
         return super()._process_saved_order(draft)
 
     def action_pos_order_paid(self):
         # También aquí, para las otras vías que pagan una orden (p. ej. el
-        # asistente de pago del backend). En el flujo del POS ya pasó por
-        # _process_saved_order; repetirlo es barato (las filas ya están
-        # bloqueadas por esta transacción).
-        self._rehalife_check_before_paid()
+        # asistente de pago del backend): esas no traen el contexto y el
+        # control corre completo. En el flujo del POS ya corrió en
+        # _process_saved_order de esta transacción y se omite.
+        checked = self.env.context.get(REHALIFE_CHECKED_CTX) or ()
+        pendientes = self.filtered(lambda o: o.id not in checked)
+        if pendientes:
+            with medir(self.env, 'reservas', pendientes):
+                pendientes._rehalife_check_before_paid()
         result = super().action_pos_order_paid()
-        for order in self:
-            self._sync_rehalife_reservation(order)
+        with medir(self.env, 'reservas', self):
+            for order in self:
+                self._sync_rehalife_reservation(order)
         return result
 
     def write(self, vals):

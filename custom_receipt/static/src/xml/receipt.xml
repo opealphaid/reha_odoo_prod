@@ -161,13 +161,9 @@
                             EL USO ILÍCITO SERÁ SANCIONADO PENALMENTE DE<br/>
                             ACUERDO A LEY
                         </div>
-                        <div style="margin-top: 10px;">
-                            <t t-if="props.data.footer">
-                                <t t-esc="props.data.footer"/>
-                            </t>
-                            <t t-else="">
-                                Ley N° 453: Tienes derecho a un trato equitativo sin discriminación en la oferta de servicios.
-                            </t>
+                        <!-- La MISMA leyenda que se envió en el XML (get_receipt_siat_data) -->
+                        <div t-if="props.data.siat_info.leyenda" style="margin-top: 10px;">
+                            <t t-esc="props.data.siat_info.leyenda"/>
                         </div>
                         <div style="margin-top: 10px; font-style: italic;">
                             "Este documento es la Representación Gráfica de un<br/>
@@ -223,6 +219,11 @@
                     </div>
 
                     <div style="border-top: 1px dashed black; margin: 10px 0;"></div>
+
+                    <!-- Factura pedida pero todavía sin CUF: sin QR ni datos SIAT -->
+                    <div t-if="props.data.siat_pendiente" style="text-align: center; margin: 10px 0; font-size: 11px; font-weight: bold;">
+                        Factura SIAT pendiente
+                    </div>
 
                     <div style="text-align: center; margin: 10px 0; font-size: 10px;">
                         <div>Desarrollado por Alpha Systems S.R.L.</div>

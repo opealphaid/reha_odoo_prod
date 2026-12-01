@@ -146,6 +146,17 @@ class RehalifeReservation(models.Model):
             return self.env['product.product'].browse(status['product_id'])
         return self._resolve_product_servicio()
 
+    def _referencia_para_pvm(self):
+        """Referencia legible de la reserva para el chatter del PVM creado al
+        cobrarla: '<external_id> de <paciente> del DD/MM/AAAA'."""
+        self.ensure_one()
+        ref = self.external_id or str(self.id)
+        if self.partner_id:
+            ref += ' de %s' % self.partner_id.name
+        if self.reservation_date:
+            ref += ' del %s' % self.reservation_date.strftime('%d/%m/%Y')
+        return ref
+
     def _get_cobertura_info(self, crear_pvm=False, producto=None):
         """Cobertura de una reserva de seguro. Devuelve {pvm, linea, precio,
         porcentaje, monto_aseguradora, monto_paciente, cobrable, motivo,
@@ -214,7 +225,9 @@ class RehalifeReservation(models.Model):
         a_crear = False
         if not (pvm and pvm.state == 'sale' and pvm.periodo == periodo
                 and pvm.partner_id == self.aseguradora_id):
-            res = SaleOrder._asegurar_pedido_marco(self.aseguradora_id, periodo, crear=crear_pvm)
+            res = SaleOrder._asegurar_pedido_marco(
+                self.aseguradora_id, periodo, crear=crear_pvm,
+                origen={'tipo': 'cobro_reserva', 'referencia': self._referencia_para_pvm()})
             pvm = res['pedido']
             if not pvm:
                 if res['motivo'] or not res['fuente']:

@@ -9,7 +9,36 @@ import base64
 from lxml import etree
 from datetime import datetime, timezone, timedelta
 import os
+import threading
 from odoo.modules.module import get_module_path
+
+from .siat_fechas import vigencia_siat_a_utc
+from .pos_timing import medir
+
+# Caché por proceso del XSD de la factura computarizada: se parsea una sola
+# vez (carga perezosa, protegida para varios hilos) y se reutiliza.
+_XSD_LOCK = threading.Lock()
+_XSD_CACHE = {}
+
+
+def _get_xsd_computarizada():
+    """etree.XMLSchema de facturaComputarizadaCompraVenta.xsd, o None si el
+    archivo no existe (mismo comportamiento de antes: se salta la validación)."""
+    schema = _XSD_CACHE.get('computarizada')
+    if schema is not None:
+        return schema
+    with _XSD_LOCK:
+        schema = _XSD_CACHE.get('computarizada')
+        if schema is None:
+            xsd_path = os.path.join(get_module_path('alpha_siat'), 'data',
+                                    'facturaComputarizadaCompraVenta.xsd')
+            if not os.path.exists(xsd_path):
+                _logger.warning("XSD no encontrado en %s, saltando validacion", xsd_path)
+                return None
+            with open(xsd_path, 'rb') as xsd_file:
+                schema = etree.XMLSchema(etree.parse(xsd_file))
+            _XSD_CACHE['computarizada'] = schema
+    return schema
 
 _logger = logging.getLogger(__name__)
 class SiatClient(models.AbstractModel):
@@ -128,11 +157,16 @@ class SiatClient(models.AbstractModel):
             combined = mensajes_text or self._extract_soap_fault(r.text) or r.text
             return {"error": True, "http_status": r.status_code,
                     "mensajes": f"No 'codigo' in SIAT response. Details: {combined}", "raw": r.text}
-        parsed_fecha = None
+        # fechaVigencia = momento exacto en que VENCE el CUIS, con zona
+        # (ej. "...T11:23:49.933-04:00"). Se guarda en UTC naive (formato
+        # de Odoo); antes se le quitaba la zona y quedaba corrida 4 h.
         try:
-            parsed_fecha = parser.parse(fecha).strftime("%Y-%m-%d %H:%M:%S") if fecha else None
-        except Exception:
-            parsed_fecha = fecha
+            parsed_fecha = vigencia_siat_a_utc(fecha)
+        except ValueError as e:
+            _logger.error("CUIS %s: fechaVigencia inválida: %s", codigo, e)
+            return {"error": True, "http_status": r.status_code,
+                    "mensajes": f"El SIAT devolvió el CUIS sin una fechaVigencia válida: {e}",
+                    "raw": r.text}
 
         return {"error": False, "codigo": codigo, "vigencia": parsed_fecha, "mensajes": mensajes_text or '',
                 "raw": r.text}
@@ -270,12 +304,20 @@ class SiatClient(models.AbstractModel):
                 "raw": r.text
             }
 
-        # Parse date
-        parsed_fecha = None
+        # fechaVigencia = momento exacto en que VENCE el CUFD (24 h después
+        # de emitido), con zona (ej. "...T11:23:49.933-04:00"). Se guarda en
+        # UTC naive (formato de Odoo); antes se le quitaba la zona y quedaba
+        # corrida 4 h.
         try:
-            parsed_fecha = parser.parse(fecha).strftime("%Y-%m-%d %H:%M:%S") if fecha else None
-        except Exception:
-            parsed_fecha = fecha
+            parsed_fecha = vigencia_siat_a_utc(fecha)
+        except ValueError as e:
+            _logger.error("CUFD %s: fechaVigencia inválida: %s", codigo, e)
+            return {
+                "error": True,
+                "http_status": r.status_code,
+                "mensajes": f"El SIAT devolvió el CUFD sin una fechaVigencia válida: {e}",
+                "raw": r.text
+            }
 
         return {
             "error": False,
@@ -2257,49 +2299,42 @@ class SiatClient(models.AbstractModel):
 #--- funciones para facturacion desde PDV
     def validar_xml_contra_xsd(self, xml_string, xsd_path=None):
         """
-        Valida el XML contra el XSD de SIAT
+        Valida el XML contra el XSD de SIAT (solo modalidad computarizada;
+        la electrónica se salta). El etree.XMLSchema se carga una sola vez
+        por proceso (_get_xsd_computarizada).
 
         :param xml_string: String del XML a validar
-        :param xsd_path: Ruta al archivo XSD (opcional)
+        :param xsd_path: Ruta al archivo XSD (opcional, no se usa)
         :return: dict con resultado de validación
         """
         try:
-            _logger.info("Validando XML contra XSD de SIAT...")
-
-            # Obtener ruta del XSD
-            module_path = get_module_path('alpha_siat')
             if 'facturaElectronicaCompraVenta' in xml_string:
-                _logger.info('Factura Electronica: saltando validacion XSD local')
+                _logger.debug('Factura Electronica: saltando validacion XSD local')
                 return {'valido': True, 'errores': []}
-            xsd_path = os.path.join(module_path, 'data', 'facturaComputarizadaCompraVenta.xsd')
 
-            if not os.path.exists(xsd_path):
-                _logger.warning(f"XSD no encontrado en {xsd_path}, saltando validacion")
-                return {'valido': True, 'errores': [], 'warning': 'XSD no disponible'}
+            with medir(self.env, 'xsd'):
+                xsd_schema = _get_xsd_computarizada()
+                if xsd_schema is None:
+                    return {'valido': True, 'errores': [], 'warning': 'XSD no disponible'}
 
-            # Parsear el XML
-            xml_doc = etree.fromstring(xml_string.encode('utf-8'))
+                xml_doc = etree.fromstring(xml_string.encode('utf-8'))
+                # Un mismo XMLSchema puede validar en varios hilos, pero su
+                # error_log es compartido: validar y leer errores bajo el lock.
+                with _XSD_LOCK:
+                    valido = xsd_schema.validate(xml_doc)
+                    errores = [] if valido else [
+                        "Linea %s: %s" % (error.line, error.message) for error in xsd_schema.error_log
+                    ]
 
-            # Cargar el XSD
-            with open(xsd_path, 'rb') as xsd_file:
-                xsd_doc = etree.parse(xsd_file)
-                xsd_schema = etree.XMLSchema(xsd_doc)
-
-            # Validar
-            if xsd_schema.validate(xml_doc):
-                _logger.info("XML válido contra XSD")
+            if valido:
+                _logger.debug("XML válido contra XSD")
                 return {'valido': True, 'errores': []}
-            else:
-                errores = []
-                for error in xsd_schema.error_log:
-                    error_msg = f"Linea {error.line}: {error.message}"
-                    errores.append(error_msg)
-                    _logger.error(f"  ✗ {error_msg}")
-
-                return {'valido': False, 'errores': errores}
+            for error_msg in errores:
+                _logger.error("  XSD: %s", error_msg)
+            return {'valido': False, 'errores': errores}
 
         except Exception as e:
-            _logger.error(f"Error validando XML: {str(e)}", exc_info=True)
+            _logger.error("Error validando XML: %s", e, exc_info=True)
             return {'valido': False, 'errores': [str(e)]}
 
     def comprimir_xml_gzip(self, xml_string):
@@ -2319,7 +2354,7 @@ class SiatClient(models.AbstractModel):
             # Comprimir con GZIP
             compressed = gzip.compress(xml_bytes)
 
-            _logger.info(f"XML comprimido: {len(xml_bytes)} bytes -> {len(compressed)} bytes")
+            _logger.debug("XML comprimido: %s bytes -> %s bytes", len(xml_bytes), len(compressed))
             return compressed
 
         except Exception as e:
@@ -2338,7 +2373,7 @@ class SiatClient(models.AbstractModel):
             hash_obj.update(data)
             hash_hex = hash_obj.hexdigest().lower()
 
-            _logger.info(f"Hash SHA-256 calculado: {hash_hex}")
+            _logger.debug("Hash SHA-256 calculado: %s", hash_hex)
             return hash_hex
 
         except Exception as e:
@@ -2357,9 +2392,7 @@ class SiatClient(models.AbstractModel):
         :param sucursal: alpha.siat.sucursal record (sucursal/PDV emisor)
         :return: dict con resultado del envío
         """
-        _logger.info("=" * 100)
-        _logger.info("INICIANDO ENVIO DE FACTURA A SIAT")
-        _logger.info("=" * 100)
+        _logger.debug("INICIANDO ENVIO DE FACTURA A SIAT")
 
         try:
             # Validar parámetros
@@ -2374,15 +2407,10 @@ class SiatClient(models.AbstractModel):
             if not xml_string:
                 return {'error': True, 'mensajes': 'XML de factura no proporcionado'}
 
-            _logger.info(f"Parametros recibidos:")
-            _logger.info(f"  Compania: {company.name}")
-            _logger.info(f"  NIT: {company.vat}")
-            _logger.info(f"  CUIS: {cuis[:20]}...")
-            _logger.info(f"  CUFD: {cufd[:20]}...")
-            _logger.info(f"  Tamano XML: {len(xml_string)} bytes")
+            _logger.debug("Parametros: compañía %s, NIT %s, CUIS %s..., CUFD %s..., XML %s bytes",
+                          company.name, company.vat, cuis[:20], cufd[:20], len(xml_string))
 
             # PASO 1: VALIDAR XML CONTRA XSD
-            _logger.info("Paso 1: Validando XML contra XSD...")
             validacion = self.validar_xml_contra_xsd(xml_string)
 
             if not validacion['valido']:
@@ -2399,23 +2427,16 @@ class SiatClient(models.AbstractModel):
                     'errores_validacion': validacion['errores']
                 }
 
-            _logger.info("XML validado correctamente contra XSD")
-
             # Paso 2: Comprimir XML
-            _logger.info("Paso 2: Comprimiendo XML en GZIP...")
             xml_comprimido = self.comprimir_xml_gzip(xml_string)
 
             # Paso 3: Calcular hash del archivo comprimido
-            _logger.info("Paso 3: Calculando hash SHA-256...")
             hash_archivo = self.calcular_hash_sha256(xml_comprimido)
 
             # Paso 4: Codificar en base64 para envío
-            _logger.info("Paso 4: Codificando archivo en base64...")
             archivo_base64 = base64.b64encode(xml_comprimido).decode('utf-8')
 
             # Paso 5: Preparar URL del servicio
-            _logger.info("Paso 5: Preparando URL del servicio...")
-
             # USAR EL NUEVO CAMPO wsdl_compra_venta
             url = (config.wsdl_compra_venta or '').strip()
 
@@ -2429,11 +2450,9 @@ class SiatClient(models.AbstractModel):
             if url.endswith('?wsdl') or '?wsdl' in url:
                 url = url.split('?wsdl')[0]
 
-            _logger.info(f"URL servicio: {url}")
+            _logger.debug("URL servicio: %s", url)
 
             # Paso 6: Preparar solicitud SOAP
-            _logger.info("Paso 6: Preparando solicitud SOAP...")
-
             ahora_utc = datetime.now(timezone.utc)
 
             # Convertir a hora de Bolivia (UTC-4)
@@ -2443,9 +2462,7 @@ class SiatClient(models.AbstractModel):
             # Formatear fecha para SIAT (sin zona horaria en el string)
             fecha_envio = ahora_bolivia.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3]
 
-            _logger.info(f"Hora UTC: {ahora_utc.strftime('%Y-%m-%d %H:%M:%S')}")
-            _logger.info(f"Hora Bolivia (UTC-4): {ahora_bolivia.strftime('%Y-%m-%d %H:%M:%S')}")
-            _logger.info(f"Fecha envio formateada: {fecha_envio}")
+            _logger.debug("Fecha envio (hora de Bolivia): %s", fecha_envio)
 
             nit = (company.vat or '').strip()
 
@@ -2478,42 +2495,24 @@ class SiatClient(models.AbstractModel):
                 "apikey": f"TokenApi {config.token or ''}"
             }
 
-            _logger.info("\n" + "=" * 100)
-            _logger.info("PARAMETROS DECODIFICADOS:")
-            _logger.info("=" * 100)
-            _logger.info(f"  NIT: {nit}")
-            _logger.info(f"  CUIS: {cuis}")
-            _logger.info(f"  CUFD: {cufd}")
-            _logger.info(f"  Codigo Ambiente: {config.codigo_ambiente}")
-            _logger.info(f"  Codigo Modalidad: {config.modalidad}")
-            _logger.info(f"  Codigo Sistema: {config.codigo_sistema or 'N/A'}")
-            _logger.info(f"  Codigo Sucursal: {sucursal.codigo_sucursal or 0}")
-            _logger.info(f"  Codigo Punto Venta: {sucursal.codigo_punto_venta or 0}")
-            _logger.info(f"  Hash Archivo: {hash_archivo}")
-            _logger.info(f"  Fecha Envio: {fecha_envio}")
-            _logger.info(f"  Tamaño Archivo Base64: {len(archivo_base64)} caracteres")
-            _logger.info("=" * 100)
+            _logger.debug(
+                "Recepción factura: NIT %s, CUIS %s, CUFD %s, ambiente %s, modalidad %s, sistema %s, "
+                "sucursal %s, PDV %s, hash %s, fecha envío %s, archivo base64 %s chars",
+                nit, cuis, cufd, config.codigo_ambiente, config.modalidad, config.codigo_sistema or 'N/A',
+                sucursal.codigo_sucursal or 0, sucursal.codigo_punto_venta or 0, hash_archivo,
+                fecha_envio, len(archivo_base64))
+            _logger.debug("XML FACTURA enviado (contenido del archivo):\n%s", xml_string)
 
+            # Paso 7: Enviar solicitud (requests.post directo, SIN sesión
+            # reutilizada ni reintentos: riesgo de doble envío)
             try:
-                xml_decodificado = gzip.decompress(base64.b64decode(archivo_base64)).decode('utf-8')
-                _logger.info("\n" + "=" * 100)
-                _logger.info("XML FACTURA DECODIFICADO (contenido del archivo):")
-                _logger.info("=" * 100)
-                _logger.info(xml_decodificado)
-                _logger.info("=" * 100)
-            except Exception as e:
-                _logger.warning(f"No se pudo decodificar el XML del archivo: {str(e)}")
-
-            # Paso 7: Enviar solicitud
-            _logger.info("Paso 7: Enviando solicitud a SIAT...")
-
-            try:
-                response = requests.post(
-                    url,
-                    data=body.encode('utf-8'),
-                    headers=headers,
-                    timeout=60
-                )
+                with medir(self.env, 'siat'):
+                    response = requests.post(
+                        url,
+                        data=body.encode('utf-8'),
+                        headers=headers,
+                        timeout=60
+                    )
             except requests.exceptions.Timeout:
                 return {
                     'error': True,
@@ -2530,11 +2529,10 @@ class SiatClient(models.AbstractModel):
                     'mensajes': f'Error en peticion HTTP: {str(e)}'
                 }
 
-            _logger.info(f"Respuesta HTTP: {response.status_code}")
+            _logger.debug("Respuesta HTTP: %s", response.status_code)
 
             if response.status_code >= 400:
-                _logger.error(f"Error HTTP {response.status_code}")
-                _logger.error(f"Respuesta: {response.text[:500]}...")
+                _logger.error("Error HTTP %s del SIAT. Respuesta: %s...", response.status_code, response.text[:500])
                 return {
                     'error': True,
                     'http_status': response.status_code,
@@ -2545,20 +2543,17 @@ class SiatClient(models.AbstractModel):
             # Parsear respuesta
             resultado = self._parsear_respuesta_recepcion_factura(response.text)
 
-            _logger.info("=" * 100)
-            _logger.info("RESULTADO ENVIO FACTURA:")
-            _logger.info(f"  Error: {resultado.get('error', False)}")
-            _logger.info(f"  Estado: {resultado.get('estado', 'N/A')}")
-            _logger.info(f"  Descripcion: {resultado.get('descripcion_estado', 'N/A')}")
-            _logger.info(f"  Codigo Recepcion: {resultado.get('codigoRecepcion', 'N/A')}")
-            _logger.info(f"  Transaccion: {resultado.get('transaccion', 'N/A')}")
-            _logger.info(f"  Mensajes: {resultado.get('mensajes', 'N/A')}")
-            _logger.info("=" * 100)
+            _logger.debug(
+                "Resultado envío factura: error %s, estado %s (%s), código recepción %s, "
+                "transacción %s, mensajes %s",
+                resultado.get('error', False), resultado.get('estado', 'N/A'),
+                resultado.get('descripcion_estado', 'N/A'), resultado.get('codigoRecepcion', 'N/A'),
+                resultado.get('transaccion', 'N/A'), resultado.get('mensajes', 'N/A'))
 
             return resultado
 
         except Exception as e:
-            _logger.error(f"Error critico enviando factura: {str(e)}", exc_info=True)
+            _logger.error("Error critico enviando factura: %s", e, exc_info=True)
             return {
                 'error': True,
                 'mensajes': f"Error critico: {str(e)}"
