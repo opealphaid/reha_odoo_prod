@@ -1,231 +1,86 @@
 /** @odoo-module */
 import { OrderReceipt } from "@point_of_sale/app/screens/receipt_screen/receipt/order_receipt";
 import { patch } from "@web/core/utils/patch";
-import { loadJS } from "@web/core/assets";
 import { useService } from "@web/core/utils/hooks";
+import { onWillStart, onWillUpdateProps } from "@odoo/owl";
 
-let QRCodeLib = null;
-
-// Cache global para almacenar datos SIAT
+// Caché por orden (pos_reference) de la respuesta de get_receipt_siat_data.
+// El recibo se renderiza varias veces (pantalla, impresión, reimpresión):
+// solo la primera vez va al servidor.
 const SIAT_CACHE = new Map();
 
-async function loadQRCodeLibrary() {
-    if (!QRCodeLib) {
-        try {
-            await loadJS("https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js");
-            QRCodeLib = window.QRCode;
-            console.log("✅ Librería QRCode cargada");
-        } catch (error) {
-            console.error("❌ Error cargando librería QRCode:", error);
-        }
-    }
-    return QRCodeLib;
-}
+// Si el servidor no responde en este tiempo, el recibo se muestra sin datos
+// SIAT (no se cachea, el siguiente render vuelve a intentar).
+const RPC_TIMEOUT_MS = 8000;
 
-async function generateQRCodeBase64(text) {
-    console.log("🟡 Generando QR con texto:", text);
-    await loadQRCodeLibrary();
-
-    if (QRCodeLib) {
-        try {
-            const tempDiv = document.createElement('div');
-            tempDiv.style.display = 'none';
-            document.body.appendChild(tempDiv);
-
-            const qrcode = new QRCodeLib(tempDiv, {
-                text: text,
-                width: 200,
-                height: 200,
-                colorDark: "#000000",
-                colorLight: "#ffffff",
-                correctLevel: QRCodeLib.CorrectLevel.M
-            });
-
-            await new Promise(resolve => setTimeout(resolve, 100));
-
-            const canvas = tempDiv.querySelector('canvas');
-            if (canvas) {
-                const base64 = canvas.toDataURL('image/png');
-                console.log("✅ QR real generado:", base64.substring(0, 100));
-                document.body.removeChild(tempDiv);
-                return base64;
-            }
-        } catch (error) {
-            console.error("❌ Error generando QR:", error);
-        }
-    }
-
-    return generatePlaceholderQR(text);
-}
-
-function generatePlaceholderQR(text) {
-    console.log("⚠️ Usando placeholder para QR");
-    const canvas = document.createElement('canvas');
-    const size = 200;
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d');
-
-    ctx.fillStyle = 'white';
-    ctx.fillRect(0, 0, size, size);
-    ctx.strokeStyle = 'black';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(10, 10, size-20, size-20);
-    ctx.fillStyle = 'black';
-    ctx.font = 'bold 16px Arial';
-    ctx.textAlign = 'center';
-    ctx.fillText('QR CODE', size/2, size/2 - 20);
-    ctx.font = '12px Arial';
-    ctx.fillText(text.substring(0, 25), size/2, size/2);
-    ctx.fillText(text.substring(25, 50), size/2, size/2 + 20);
-
-    return canvas.toDataURL('image/png');
+function applySiatData(data, cached) {
+    data.siat_info = cached.siat_info || null;
+    data.custom_qr_code = cached.qr_image || null;
+    data.monto_letras = cached.monto_letras || null;
+    data.siat_pendiente = Boolean(cached.siat_pendiente);
 }
 
 patch(OrderReceipt.prototype, {
     setup() {
         super.setup();
         this.orm = useService("orm");
-
-        console.log("=".repeat(100));
-        console.log("🟣 RECEIPT SETUP - Datos recibidos");
-        console.log("=".repeat(100));
-        console.log("Props completos:", this.props);
-        console.log("Data:", this.props.data);
-        console.log("Nombre orden:", this.props.data?.name);
-        console.log("To Invoice:", this.props.data?.to_invoice);
-        console.log("=".repeat(100));
-
-        // Primero intentar cargar desde cache INMEDIATAMENTE
-        const orderName = this.props.data?.name;
-        if (orderName && SIAT_CACHE.has(orderName)) {
-            console.log("⚡ Cargando desde cache inmediatamente");
-            const cached = SIAT_CACHE.get(orderName);
-            this.props.data.custom_qr_code = cached.custom_qr_code;
-            this.props.data.siat_info = cached.siat_info;
-            this.props.data.monto_letras = cached.monto_letras;
-            this.props.data.footer = cached.footer; // ✅ Cargar footer del cache
-        }
-
-        // Luego cargar/actualizar datos SIAT
-        this.loadSiatData();
+        // onWillStart: los datos llegan ANTES del primer render, así que la
+        // impresión (renderer.toHtml, que espera el render) ya los incluye,
+        // también al reimprimir desde la lista de órdenes.
+        onWillStart(() => this.loadSiatData(this.props.data));
+        // La pantalla del recibo arma props.data de nuevo en cada render
+        // (pos.orderExportForPrinting): sin esto se perderían los datos SIAT.
+        // Con la caché ya llena no hay RPC.
+        onWillUpdateProps((nextProps) => this.loadSiatData(nextProps.data));
     },
 
-    async getRandomLeyenda() {
+    async loadSiatData(data) {
+        const orderName = data?.name;
+        if (!orderName) {
+            return;
+        }
+
+        // 1) Caché ANTES de cualquier RPC
+        if (SIAT_CACHE.has(orderName)) {
+            applySiatData(data, SIAT_CACHE.get(orderName));
+            return;
+        }
+
+        // 2) UNA sola RPC con todo lo que imprime el recibo
+        const t0 = performance.now();
+        let result;
         try {
-            console.log("🎲 Obteniendo leyenda aleatoria...");
-
-            // Obtener todas las leyendas activas
-            const leyendas = await this.orm.searchRead(
-                "alpha.siat.leyenda",
-                [["active", "=", true]],
-                ["id", "descripcion_leyenda", "codigo_actividad"],
-                { limit: 0 } // Sin límite para obtener todas
-            );
-
-            if (leyendas && leyendas.length > 0) {
-                // Seleccionar una aleatoria
-                const randomIndex = Math.floor(Math.random() * leyendas.length);
-                const randomLeyenda = leyendas[randomIndex];
-                console.log("✅ Leyenda aleatoria seleccionada:", randomLeyenda.descripcion_leyenda);
-                return randomLeyenda.descripcion_leyenda;
-            } else {
-                console.warn("⚠️ No se encontraron leyendas activas");
-                return "Ley N° 453: Tienes derecho a un trato equitativo sin discriminación en la oferta de servicios.";
-            }
+            result = await Promise.race([
+                this.orm.call("pos.order", "get_receipt_siat_data", [orderName]),
+                new Promise((_, reject) =>
+                    setTimeout(() => reject(new Error("timeout")), RPC_TIMEOUT_MS)
+                ),
+            ]);
         } catch (error) {
-            console.error("❌ Error obteniendo leyenda aleatoria:", error);
-            return "Ley N° 453: Tienes derecho a un trato equitativo sin discriminación en la oferta de servicios.";
+            console.warn("[RECEIPT] Datos SIAT no disponibles para", orderName, error);
+            return;
+        } finally {
+            console.debug(
+                `[POS-TIMING] recibo ${orderName}: get_receipt_siat_data ${Math.round(
+                    performance.now() - t0
+                )} ms`
+            );
+        }
+
+        const cached = {
+            siat_info: result?.has_siat ? result.siat_info : null,
+            qr_image: result?.has_siat ? result.qr_image : null,
+            monto_letras: result?.has_siat ? result.monto_letras : null,
+            // Con factura pedida pero todavía sin CUF: sin QR, texto corto
+            siat_pendiente: Boolean(result?.found && !result.has_siat && result.to_invoice),
+        };
+        applySiatData(data, cached);
+
+        // Solo se cachea lo definitivo: la orden existe en el servidor y no
+        // está pendiente de SIAT (si lo está, al reimprimir se vuelve a pedir
+        // por si ya se reenvió).
+        if (result?.found && !cached.siat_pendiente) {
+            SIAT_CACHE.set(orderName, cached);
         }
     },
-
-    async loadSiatData() {
-        try {
-            const orderName = this.props.data?.name;
-
-            if (!orderName) {
-                console.warn("⚠️ No se encontró nombre de orden");
-                this.generateFallbackQR();
-                return;
-            }
-
-            // 🎲 OBTENER LEYENDA ALEATORIA AL INICIO
-            const leyendaAleatoria = await this.getRandomLeyenda();
-            this.props.data.footer = leyendaAleatoria;
-            console.log("📝 Leyenda asignada:", leyendaAleatoria);
-
-            // Verificar si ya tenemos datos en cache
-            if (SIAT_CACHE.has(orderName)) {
-                console.log("📦 Usando datos SIAT desde cache (ya cargado antes)");
-                const cached = SIAT_CACHE.get(orderName);
-                this.props.data.custom_qr_code = cached.custom_qr_code;
-                this.props.data.siat_info = cached.siat_info;
-                this.props.data.monto_letras = cached.monto_letras;
-                // Usar la leyenda del cache si existe, sino usar la nueva
-                if (cached.footer) {
-                    this.props.data.footer = cached.footer;
-                }
-                // Forzar render para asegurar que se muestre
-                setTimeout(() => this.render(), 50);
-                return;
-            }
-
-            console.log(`🔍 Buscando datos SIAT de la orden: ${orderName}`);
-
-            // Un solo RPC: datos SIAT + líneas/totales calculados igual que el
-            // XML de alpha_siat + URL del QR (armada en Python).
-            const result = await this.orm.call(
-                "pos.order",
-                "get_receipt_siat_data",
-                [orderName]
-            );
-
-            if (result && result.has_siat && result.siat_info) {
-                const siatInfo = result.siat_info;
-                console.log("🎫 Orden tiene factura SIAT", siatInfo.numero_factura);
-                console.log("🔗 URL QR SIAT:", result.qr_url);
-
-                const qrBase64 = await generateQRCodeBase64(result.qr_url);
-
-                // GUARDAR EN CACHE para que persista al imprimir
-                SIAT_CACHE.set(orderName, {
-                    custom_qr_code: qrBase64,
-                    siat_info: siatInfo,
-                    monto_letras: result.monto_letras || null,
-                    footer: this.props.data.footer // ✅ Guardar la leyenda en cache
-                });
-
-                // Inyectar datos en props
-                this.props.data.custom_qr_code = qrBase64;
-                this.props.data.siat_info = siatInfo;
-                this.props.data.monto_letras = result.monto_letras || null;
-
-                // Forzar re-render
-                this.render();
-            } else {
-                console.log("⚠️ Orden sin factura SIAT (no tiene CUF o no existe) - usando QR genérico");
-                this.generateFallbackQR();
-            }
-
-        } catch (error) {
-            console.error("❌ Error cargando datos SIAT:", error);
-            this.generateFallbackQR();
-        }
-    },
-
-    async generateFallbackQR() {
-        const qrText = `FACTURA - ${this.props.data.name} - ALPHA SYSTEMS - BOLIVIA`;
-        const qrBase64 = await generateQRCodeBase64(qrText);
-
-        // También guardar en cache el fallback con la leyenda
-        SIAT_CACHE.set(this.props.data.name, {
-            custom_qr_code: qrBase64,
-            siat_info: null,
-            footer: this.props.data.footer // ✅ Guardar la leyenda también en el fallback
-        });
-
-        this.props.data.custom_qr_code = qrBase64;
-        console.log("✅ QR genérico generado");
-        this.render();
-    }
 });

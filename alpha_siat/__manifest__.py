@@ -1,6 +1,6 @@
 {
     "name": "Alpha SIAT - Bolivia Electronic Invoicing - Reha",
-    "version": "18.5",
+    "version": "18.6",
     "author": "ALPHA SYSTEMS",
     "license": "LGPL-3",
     "category": "Accounting/Localizations",

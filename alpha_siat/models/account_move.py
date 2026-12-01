@@ -272,6 +272,7 @@ class AccountMove(models.Model):
         """
         self.ensure_one()
         import requests
+        from .siat_firma_http import post_firma
 
         url_firma = config.url_firma
         if not url_firma:
@@ -281,26 +282,21 @@ class AccountMove(models.Model):
                 "Configure la URL en: Facturacion > Configuracion > SIAT > URL Microservicio de Firma"
             )
 
-        _logger.info("=" * 80)
-        _logger.info(f"[FIRMA] Enviando XML al microservicio: {url_firma}")
-        _logger.info(f"[FIRMA] Tamano XML: {len(xml_string)} chars")
-        _logger.info("[FIRMA] XML a firmar:")
-        _logger.info(xml_string)
-        _logger.info("=" * 80)
+        _logger.debug("[FIRMA] Enviando XML (%s chars) al microservicio: %s", len(xml_string), url_firma)
+        _logger.debug("[FIRMA] XML a firmar:\n%s", xml_string)
 
         try:
-            response = requests.post(
+            # Conexión reutilizada por hilo + 1 reintento si estaba cerrada
+            # (siat_firma_http). Mismo timeout de siempre.
+            response = post_firma(
                 url_firma,
                 data=xml_string.encode('utf-8'),
                 headers={'Content-Type': 'application/xml'},
                 timeout=30
             )
 
-            _logger.info("=" * 80)
-            _logger.info(f"[FIRMA] HTTP Status: {response.status_code}")
-            _logger.info(f"[FIRMA] Respuesta ({len(response.text)} chars):")
-            _logger.info(response.text)
-            _logger.info("=" * 80)
+            _logger.debug("[FIRMA] HTTP %s, respuesta (%s chars):\n%s",
+                          response.status_code, len(response.text), response.text)
 
             response.raise_for_status()
 
@@ -312,7 +308,7 @@ class AccountMove(models.Model):
                     f"Respuesta recibida: {xml_firmado[:200] if xml_firmado else '(vacia)'}"
                 )
 
-            _logger.info("\u2713 [FIRMA] XML firmado correctamente")
+            _logger.debug("[FIRMA] XML firmado correctamente")
             return xml_firmado
 
         except requests.exceptions.ConnectionError:
@@ -368,15 +364,9 @@ class AccountMove(models.Model):
         """Acción para enviar la factura a SIAT desde Invoicing"""
         self.ensure_one()
 
-        _logger.info("=" * 100)
-        _logger.info(f"ENVIAR FACTURA A SIAT - Factura: {self.name}")
-        _logger.info(f"Moneda: {self.currency_id.name}")
-        _logger.info(f"Es moneda extranjera: {self.siat_es_moneda_extranjera}")
-        if self.siat_es_moneda_extranjera:
-            _logger.info(f"Tipo de Cambio: {self.siat_tipo_cambio}")
-            _logger.info(f"Monto en {self.currency_id.name}: {self.siat_monto_total_moneda}")
-            _logger.info(f"Monto en BOB: {self.siat_monto_total_bolivianos}")
-        _logger.info("=" * 100)
+        _logger.debug("ENVIAR FACTURA A SIAT - Factura: %s | moneda %s | extranjera %s | tipo de cambio %s | "
+                      "monto %s | monto BOB %s", self.name, self.currency_id.name, self.siat_es_moneda_extranjera,
+                      self.siat_tipo_cambio, self.siat_monto_total_moneda, self.siat_monto_total_bolivianos)
 
         # Validaciones previas
         if self.move_type not in ['out_invoice', 'out_refund']:
@@ -425,7 +415,7 @@ class AccountMove(models.Model):
         """Valida que la factura tenga todos los requisitos para SIAT"""
         self.ensure_one()
 
-        _logger.info("Validando requisitos SIAT para factura...")
+        _logger.debug("Validando requisitos SIAT para factura...")
 
         # 1. Validar cliente
         if not self.partner_id:
@@ -531,7 +521,7 @@ class AccountMove(models.Model):
         if not self.invoice_line_ids:
             raise UserError("FACTURA SIN LINEAS\n\nLa factura debe tener al menos una línea de producto.")
 
-        _logger.info("✓ Todas las validaciones pasaron correctamente")
+        _logger.debug("Todas las validaciones pasaron correctamente")
 
     def _resolver_siat_sucursal(self):
         """Resuelve y persiste la Sucursal SIAT de esta factura.
@@ -555,7 +545,7 @@ class AccountMove(models.Model):
         nunca pide un CUFD al SIAT. Sin CUFD vigente lanza UserError."""
         sucursal = self.siat_sucursal_id or self.env['alpha.siat.sucursal'].get_sucursal_for_user(self.company_id)
         cufd_valido = self.env['alpha.siat.cufd']._get_vigente_o_error(self.company_id, sucursal)
-        _logger.info("✓ CUFD vigente %s... (vence %s, hora de Bolivia)",
+        _logger.debug("CUFD vigente %s... (vence %s, hora de Bolivia)",
                      (cufd_valido.cufd or '')[:20], formato_bolivia(cufd_valido.fecha_vigencia))
         return cufd_valido
 
@@ -567,7 +557,7 @@ class AccountMove(models.Model):
         sucursal = self._resolver_siat_sucursal()
         siguiente_numero = sucursal.get_next_numero_factura()
 
-        _logger.info(f"Número de factura SIAT asignado: {siguiente_numero} (sucursal: {sucursal.name})")
+        _logger.debug("Número de factura SIAT asignado: %s (sucursal: %s)", siguiente_numero, sucursal.name)
         return siguiente_numero
 
     def _generar_cuf_dinamico_invoice(self, numero_factura, fecha_hora_bolivia, cufd_record=None):
@@ -586,7 +576,6 @@ class AccountMove(models.Model):
             )
 
             if resultado and resultado.get('cuf'):
-                _logger.info(f"CUF generado: {resultado['cuf']}")
                 return resultado
             else:
                 raise ValidationError("No se pudo generar el CUF")
@@ -610,14 +599,9 @@ class AccountMove(models.Model):
     def _generar_xml_factura_siat_invoice(self):
         self.ensure_one()
 
-        _logger.info("=" * 100)
-        _logger.info(f"GENERANDO XML FACTURA SIAT - Invoice: {self.name}")
-        _logger.info(f"Moneda: {self.currency_id.name}")
-        if self.siat_es_moneda_extranjera:
-            _logger.info(f"Tipo de Cambio: {self.siat_tipo_cambio}")
-            _logger.info(f"Monto en {self.currency_id.name}: {self.siat_monto_total_moneda}")
-            _logger.info(f"Monto en BOB: {self.siat_monto_total_bolivianos}")
-        _logger.info("=" * 100)
+        _logger.debug("GENERANDO XML FACTURA SIAT - Invoice: %s | moneda %s | tipo de cambio %s | monto %s | "
+                      "monto BOB %s", self.name, self.currency_id.name, self.siat_tipo_cambio,
+                      self.siat_monto_total_moneda, self.siat_monto_total_bolivianos)
 
         try:
             company = self.company_id
@@ -644,7 +628,7 @@ class AccountMove(models.Model):
             # Obtener descuento global
             descuento_global = self._get_descuento_global_amount()
             if descuento_global > 0:
-                _logger.info(f"Descuento global detectado: {descuento_global:.2f} BOB")
+                _logger.debug("Descuento global detectado: %.2f BOB", descuento_global)
 
             # ================================================================
             # CREAR XML
@@ -743,8 +727,8 @@ class AccountMove(models.Model):
                                 rounding=ROUND_HALF_UP
                             )
 
-                            _logger.error(
-                                f"DEBUG: subtotal_decimal={subtotal_decimal}, subtotal_bob_decimal={subtotal_bob_decimal}, tipo={type(subtotal_bob_decimal)}")
+                            _logger.debug(
+                                "subtotal_decimal=%s, subtotal_bob_decimal=%s", subtotal_decimal, subtotal_bob_decimal)
 
                             # Sumar al total (mantener como Decimal)
                             monto_total_bob_decimal += subtotal_bob_decimal
@@ -755,15 +739,10 @@ class AccountMove(models.Model):
                 tipo_cambio = round(self.siat_tipo_cambio, 2)
                 monto_moneda = round(self.siat_monto_total_moneda, 2)
 
-                _logger.info("╔" + "=" * 80 + "╗")
-                _logger.info(f"║ MONTOS EN XML (MONEDA EXTRANJERA):")
-                _logger.info(f"║   • Suma subtotales: {float(monto_total_bob_decimal):.2f} BOB")
-                _logger.info(f"║   • Descuento global: {descuento_global:.2f} BOB")
-                _logger.info(f"║   • montoTotal (BOB): {monto_total_bob:.2f}")
-                _logger.info(f"║   • codigoMoneda: 1 (BOB)")
-                _logger.info(f"║   • tipoCambio: {tipo_cambio:.2f}")
-                _logger.info(f"║   • montoTotalMoneda ({self.currency_id.name}): {monto_moneda:.2f}")
-                _logger.info("╚" + "=" * 80 + "╝")
+                _logger.debug("MONTOS EN XML (moneda extranjera): suma subtotales %.2f BOB, descuento global %.2f BOB, "
+                              "montoTotal %.2f BOB, tipoCambio %.2f, montoTotalMoneda %.2f %s",
+                              float(monto_total_bob_decimal), descuento_global, monto_total_bob, tipo_cambio,
+                              monto_moneda, self.currency_id.name)
             else:
                 # FACTURA EN BOB - Calcular suma de subtotales excluyendo descuento global
                 suma_subtotales = Decimal('0.0')
@@ -780,12 +759,8 @@ class AccountMove(models.Model):
                 tipo_cambio = 1.00
                 monto_moneda = monto_total_bob
 
-                _logger.info("╔" + "=" * 80 + "╗")
-                _logger.info(f"║ MONTOS EN XML (BOB):")
-                _logger.info(f"║   • Suma subtotales: {float(suma_subtotales):.2f} BOB")
-                _logger.info(f"║   • Descuento global: {descuento_global:.2f} BOB")
-                _logger.info(f"║   • montoTotal: {monto_total_bob:.2f} BOB")
-                _logger.info("╚" + "=" * 80 + "╝")
+                _logger.debug("MONTOS EN XML (BOB): suma subtotales %.2f, descuento global %.2f, montoTotal %.2f",
+                              float(suma_subtotales), descuento_global, monto_total_bob)
 
             etree.SubElement(cabecera, 'montoTotal').text = f"{monto_total_bob:.2f}"
             etree.SubElement(cabecera, 'montoTotalSujetoIva').text = f"{monto_total_bob:.2f}"
@@ -821,17 +796,17 @@ class AccountMove(models.Model):
                 'siat_numero_factura': numero_factura
             })
 
-            _logger.info("✓ XML generado exitosamente")
+            _logger.debug("XML generado (factura %s, CUF %s):\n%s", self.name, cuf_generado, xml_string)
 
             # Firma digital para modalidad Electronica En Linea
             xml_a_enviar = xml_string
             if self._es_modalidad_electronica():
-                _logger.info("Modalidad Electronica - enviando al microservicio de firma...")
+                _logger.debug("Modalidad Electronica - enviando al microservicio de firma...")
                 config = self.company_id.siat_config_id
                 xml_firmado = self._firmar_xml_electronico(xml_string, config)
                 self.write({'siat_xml_factura': xml_firmado})
                 xml_a_enviar = xml_firmado
-                _logger.info("✓ XML firmado y guardado")
+                _logger.debug("XML firmado y guardado")
 
             # Enviar a SIAT
             self._enviar_factura_a_siat_invoice(xml_a_enviar, cufd_record)
@@ -850,7 +825,7 @@ class AccountMove(models.Model):
 
             # Excluir línea de descuento global del detalle
             if self._es_linea_descuento_global(line):
-                _logger.info(f"Línea de descuento global excluida del detalle XML")
+                _logger.debug("Línea de descuento global excluida del detalle XML")
                 continue
 
             product = line.product_id
@@ -983,12 +958,9 @@ class AccountMove(models.Model):
                 'siat_fecha_envio': fields.Datetime.now()
             })
 
-            _logger.info("=" * 100)
-            _logger.info("✓ FACTURA ACEPTADA POR SIAT")
-            _logger.info(f"  Moneda: {self.currency_id.name}")
-            _logger.info(f"  Estado: {resultado.get('estado', '')}")
-            _logger.info(f"  Código Recepción: {resultado.get('codigoRecepcion', '')}")
-            _logger.info("=" * 100)
+            _logger.info("[SIAT] Factura aceptada | factura %s | N° %s | CUF %s | código recepción %s | estado %s",
+                         self.name, self.siat_numero_factura, self.siat_cuf,
+                         resultado.get('codigoRecepcion', ''), resultado.get('estado', ''))
 
             if self.siat_emails_destinatarios:
                 _logger.info("Intentando enviar PDF por correo...")
@@ -1013,9 +985,7 @@ class AccountMove(models.Model):
         for move in self:
             if move.move_type in ['out_invoice', 'out_refund']:
                 try:
-                    _logger.info("=" * 100)
-                    _logger.info(f"CONFIRMANDO FACTURA - Enviando automáticamente a SIAT: {move.name}")
-                    _logger.info("=" * 100)
+                    _logger.debug("CONFIRMANDO FACTURA - Enviando automáticamente a SIAT: %s", move.name)
 
                     # Validar requisitos SIAT
                     move._validar_requisitos_siat_invoice()
@@ -1024,9 +994,7 @@ class AccountMove(models.Model):
                     xml_generado = move._generar_xml_factura_siat_invoice()
 
                     if xml_generado:
-                        _logger.info("✓ FACTURA ENVIADA EXITOSAMENTE A SIAT")
-                        _logger.info(f"  CUF: {move.siat_cuf}")
-                        _logger.info(f"  Código Recepción: {move.siat_codigo_recepcion}")
+                        _logger.debug("Factura %s enviada a SIAT (CUF %s)", move.name, move.siat_cuf)
 
                 except UserError as e:
                     # Si hay error de validación, revertir la confirmación
@@ -1052,9 +1020,7 @@ class AccountMove(models.Model):
     def action_anular_factura_siat(self):
         self.ensure_one()
 
-        _logger.info("=" * 100)
-        _logger.info(f"INICIANDO ANULACIÓN DE FACTURA: {self.name}")
-        _logger.info("=" * 100)
+        _logger.info("INICIANDO ANULACIÓN DE FACTURA: %s", self.name)
 
         # Validaciones básicas
         if not self.siat_facturado:
@@ -1163,9 +1129,9 @@ class AccountMove(models.Model):
                 self.button_cancel()
                 _logger.info("✓ Factura cancelada en Odoo")
 
-            _logger.info("=" * 100)
+            _logger.debug("=" * 100)
             _logger.info("✓ PROCESO DE ANULACIÓN COMPLETADO EXITOSAMENTE")
-            _logger.info("=" * 100)
+            _logger.debug("=" * 100)
 
             return {
                 'type': 'ir.actions.client',
@@ -1357,12 +1323,12 @@ class AccountMove(models.Model):
             mail = self.env['mail.mail'].sudo().create(mail_values)
             mail.send()
 
-            _logger.info("=" * 100)
+            _logger.debug("=" * 100)
             _logger.info("✓ CORREO ENVIADO EXITOSAMENTE")
             _logger.info(f"  Destinatarios: {', '.join(emails_validos)}")
             _logger.info(f"  PDF: Factura_SIAT_{self.siat_numero_factura}.pdf")
             _logger.info(f"  XML: Factura_SIAT_{self.siat_numero_factura}.xml")
-            _logger.info("=" * 100)
+            _logger.debug("=" * 100)
 
             self.message_post(
                 body=f"""
