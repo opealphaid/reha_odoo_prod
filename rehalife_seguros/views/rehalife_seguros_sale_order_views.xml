@@ -112,6 +112,12 @@
                      adicional: el reporte QWeb genera un solo PDF con un
                      t-foreach="docs" por pedido. No aparece en la lista
                      genérica de Sales Orders/Quotations. -->
+                <!-- Orden por período (más reciente primero) y, dentro de cada
+                     mes, por aseguradora. Solo esta lista (mode="primary"):
+                     Ventas > Pedidos no cambia. -->
+                <xpath expr="//list" position="attributes">
+                    <attribute name="default_order">periodo desc, partner_id asc, id desc</attribute>
+                </xpath>
                 <xpath expr="//list" position="inside">
                     <header>
                         <button name="%(rehalife_seguros.action_report_pedido_venta_marco)d"
@@ -120,9 +126,12 @@
                                 class="btn-primary"/>
                     </header>
                 </xpath>
-                <field name="partner_id" position="after">
+                <xpath expr="//field[@name='date_order']" position="before">
                     <field name="nombre_periodo" optional="show"/>
-                </field>
+                </xpath>
+                <xpath expr="//field[@name='date_order']" position="attributes">
+                    <attribute name="string">Fecha de creación</attribute>
+                </xpath>
             </data>
         </field>
     </record>

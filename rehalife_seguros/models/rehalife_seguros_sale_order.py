@@ -1,12 +1,19 @@
 # -*- coding: utf-8 -*-
 import logging
-from dateutil.relativedelta import relativedelta
+from datetime import datetime
+
+import pytz
 
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
 from odoo.osv import expression
 
 _logger = logging.getLogger(__name__)
+
+# El cron decide "hoy" en hora de Bolivia, no con el TZ del usuario del cron
+# (base.user_root puede estar en UTC: de 20:00 a 24:00 en Bolivia ya sería
+# el día siguiente, y el 30/11 a las 21:00 aseguraría diciembre).
+_BOLIVIA_TZ = pytz.timezone('America/La_Paz')
 
 _MESES_ES = {
     1: 'Enero', 2: 'Febrero', 3: 'Marzo', 4: 'Abril', 5: 'Mayo', 6: 'Junio',
@@ -198,9 +205,9 @@ class SaleOrder(models.Model):
 
     # ── PVM por mes: búsqueda, clonado bajo demanda y cron ───────────────────
     # Pagos anticipados, Fase 4. Cada reserva de seguro usa el PVM del MES de
-    # su fecha. El cron asegura el mes actual y el siguiente por aseguradora;
-    # al COBRAR una reserva de un mes más lejano se crea bajo demanda (ver
-    # rehalife.reservation._get_cobertura_info). Un PVM nuevo se clona del
+    # su fecha. El cron asegura SOLO el mes actual (hora de Bolivia) por
+    # aseguradora, nunca el siguiente; al COBRAR una reserva de un mes sin
+    # PVM se crea bajo demanda (ver rehalife.reservation._get_cobertura_info). Un PVM nuevo se clona del
     # más reciente confirmado de esa aseguradora; si nunca tuvo uno, no se
     # inventa nada.
     @staticmethod
@@ -229,7 +236,22 @@ class SaleOrder(models.Model):
         ], order='periodo desc, id desc', limit=1)
 
     @api.model
-    def _asegurar_pedido_marco(self, aseguradora, periodo, crear=True):
+    def _texto_origen_pvm(self, origen, periodo, fuente):
+        """Mensaje del chatter para un PVM recién creado según `origen`
+        (ver _asegurar_pedido_marco)."""
+        mes = self._nombre_mes(periodo)
+        fuente_txt = fuente.nombre_periodo or fuente.name
+        tipo = (origen or {}).get('tipo')
+        if tipo == 'cron':
+            return 'Creado automáticamente por el cron para %s copiando el Pedido Marco %s.' % (
+                mes, fuente_txt)
+        if tipo == 'cobro_reserva':
+            return 'Creado al cobrar la reserva %s (%s) copiando el Pedido Marco %s.' % (
+                (origen.get('referencia') or '(sin referencia)'), mes, fuente_txt)
+        return 'Creado automáticamente para %s copiando el Pedido Marco %s.' % (mes, fuente_txt)
+
+    @api.model
+    def _asegurar_pedido_marco(self, aseguradora, periodo, crear=True, origen=None):
         """Devuelve {'pedido', 'motivo', 'fuente', 'creado'} para
         aseguradora+período (`periodo` se normaliza al día 1).
 
@@ -240,6 +262,10 @@ class SaleOrder(models.Model):
           % en porcentaje_cobertura, cantidad estimada; qty_conformidad/qty_confirmada
           en 0) y se confirma. Con crear=False solo se informa la fuente.
         - La aseguradora nunca tuvo PVM → pedido vacío y `motivo`.
+
+        `origen` (opcional, solo se usa si se crea): {'tipo': 'cron'} o
+        {'tipo': 'cobro_reserva', 'referencia': '<reserva>'}; va al chatter
+        y al log. Sin origen, texto genérico.
 
         Concurrencia: pg_advisory_xact_lock por (aseguradora, período) antes
         de buscar y crear; _check_pedido_marco_periodo_unico es una
@@ -306,13 +332,11 @@ class SaleOrder(models.Model):
             'order_line': lineas,
         })
         nuevo.action_confirm()
-        nuevo.message_post(body=(
-            'Creado automáticamente para %s copiando el Pedido Marco %s.'
-            % (self._nombre_mes(periodo), fuente.nombre_periodo or fuente.name)
-        ))
+        texto_origen = self._texto_origen_pvm(origen, periodo, fuente)
+        nuevo.message_post(body=texto_origen)
         _logger.info(
-            '[Seguros] PVM %s creado para "%s" / %s copiando %s.',
-            nuevo.name, aseguradora.name, periodo, fuente.name,
+            '[Seguros] PVM %s creado para "%s" / %s: %s',
+            nuevo.name, aseguradora.name, periodo, texto_origen,
         )
         result.update(pedido=nuevo, creado=True)
         return result
@@ -320,10 +344,12 @@ class SaleOrder(models.Model):
     @api.model
     def _cron_asegurar_pedidos_marco(self):
         """Cron diario: para cada aseguradora con al menos un PVM confirmado,
-        asegura el del mes actual y el del siguiente. Errores silenciosos:
-        se registran en el log y se sigue con la siguiente."""
-        hoy = fields.Date.context_today(self).replace(day=1)
-        periodos = (hoy, hoy + relativedelta(months=1))
+        asegura SOLO el del mes actual (hora de Bolivia). Nunca crea el del
+        mes siguiente: si un día falla, lo crea la siguiente corrida dentro
+        del mismo mes. Errores silenciosos: se registran en el log y se
+        sigue con la siguiente aseguradora."""
+        hoy = datetime.now(_BOLIVIA_TZ).date()
+        periodos = (hoy.replace(day=1),)
         aseguradoras = self.sudo().search([
             ('es_pedido_marco', '=', True), ('state', '=', 'sale'),
         ]).mapped('partner_id')
@@ -331,7 +357,8 @@ class SaleOrder(models.Model):
             for periodo in periodos:
                 try:
                     with self.env.cr.savepoint():
-                        res = self._asegurar_pedido_marco(aseguradora, periodo, crear=True)
+                        res = self._asegurar_pedido_marco(
+                            aseguradora, periodo, crear=True, origen={'tipo': 'cron'})
                     if res['creado']:
                         _logger.info(
                             '[Seguros][cron PVM] "%s" %s: creado %s.',
