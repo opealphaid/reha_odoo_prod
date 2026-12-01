@@ -3,6 +3,8 @@ from datetime import datetime
 from odoo import models, api
 from odoo.exceptions import UserError
 
+from .siat_fechas import BOLIVIA_TZ
+
 _logger = logging.getLogger(__name__)
 
 
@@ -86,7 +88,14 @@ class SiatCufGenerator(models.AbstractModel):
         return hex_resultado
 
     @api.model
-    def generar_cuf(self, company_id=None, numero_factura=1, fecha_hora_emision=None, sucursal=None):
+    def generar_cuf(self, company_id=None, numero_factura=1, fecha_hora_emision=None, sucursal=None,
+                    cufd_record=None):
+        """Genera el CUF.
+
+        :param cufd_record: alpha.siat.cufd que va en el XML de la factura
+            (el que ya resolvió el llamador). El código de control del CUF
+            sale de ESE registro: no se vuelve a buscar ni se pide uno al SIAT.
+        """
 
         _logger.info("=" * 80)
         _logger.info("INICIANDO GENERACIÓN DE CUF (Código Único de Factura)")
@@ -125,8 +134,9 @@ class SiatCufGenerator(models.AbstractModel):
             now = fecha_hora_emision
             _logger.info(f"Usando fecha/hora proporcionada: {now}")
         else:
-            now = datetime.now()
-            _logger.info(f"Usando fecha/hora actual: {now}")
+            # Hora de Bolivia explícita (no la zona del sistema operativo)
+            now = datetime.now(BOLIVIA_TZ)
+            _logger.info(f"Usando fecha/hora actual (Bolivia): {now}")
 
         fecha_hora = now.strftime("%Y%m%d%H%M%S%f")[:-3]  # yyyyMMddHHmmssSSS
         _logger.info(f"Fecha/Hora formateada para CUF: {fecha_hora}")
@@ -185,30 +195,28 @@ class SiatCufGenerator(models.AbstractModel):
 
         _logger.info(f"Cadena en Base 16: {cadena_base16}")
 
-        cufd_model = self.env['alpha.siat.cufd']
-        try:
-            cufd_codigo = cufd_model.get_or_fetch_cufd(company, sucursal=sucursal)
-
-            cufd_record = cufd_model.search([
-                ('company_id', '=', company.id),
-                ('codigo_sucursal', '=', sucursal.codigo_sucursal),
-                ('codigo_punto_venta', '=', sucursal.codigo_punto_venta),
-                ('cufd', '=', cufd_codigo),
-                ('state', '=', 'valid')
-            ], limit=1, order='fecha_vigencia desc')
-
-            if cufd_record and cufd_record.codigo_control:
-                codigo_control = cufd_record.codigo_control
-                _logger.info(f"Código de Control CUFD: {codigo_control}")
-            else:
-                _logger.warning("No se pudo obtener el código de control del CUFD")
-                codigo_control = "CODIGOCONTROLTEMPORAL"
-                _logger.info(f"Usando código temporal: {codigo_control}")
-
-        except Exception as e:
-            _logger.error(f"Error al obtener CUFD: {e}")
-            codigo_control = "CODIGOCONTROLTEMPORAL"
-            _logger.info(f"Usando código temporal: {codigo_control}")
+        # Código de control del MISMO CUFD que va en el XML (antes se buscaba
+        # otro con get_or_fetch_cufd, que podía llamar al SIAT, y si fallaba se
+        # usaba "CODIGOCONTROLTEMPORAL": la factura salía con un CUF inválido).
+        if not cufd_record:
+            raise UserError(
+                "No se puede generar el CUF: falta el CUFD de la factura.")
+        cufd_record.ensure_one()
+        if (int(cufd_record.codigo_sucursal or 0) != int(sucursal.codigo_sucursal or 0)
+                or int(cufd_record.codigo_punto_venta or 0) != int(sucursal.codigo_punto_venta or 0)):
+            raise UserError(
+                "No se puede generar el CUF: el CUFD (Suc. %s / PDV %s) no corresponde a la "
+                "sucursal %s (Suc. %s / PDV %s)." % (
+                    cufd_record.codigo_sucursal, cufd_record.codigo_punto_venta, sucursal.display_name,
+                    sucursal.codigo_sucursal, sucursal.codigo_punto_venta))
+        codigo_control = (cufd_record.codigo_control or '').strip()
+        if not codigo_control:
+            raise UserError(
+                "El CUFD vigente de la sucursal %s no tiene código de control, así que no se "
+                "puede generar el CUF y la factura no se envía al SIAT.\n\n"
+                "Genere un nuevo CUFD en SIAT Bolivia > Sucursales > %s > botón 'Obtener CUFD'."
+                % (sucursal.display_name, sucursal.display_name))
+        _logger.info(f"Código de Control CUFD: {codigo_control}")
 
         cuf_final = cadena_base16 + codigo_control
 

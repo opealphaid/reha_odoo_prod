@@ -6,6 +6,8 @@ from lxml import etree
 from datetime import datetime, timedelta, timezone
 import random
 
+from .siat_fechas import ahora_utc, formato_bolivia
+
 _logger = logging.getLogger(__name__)
 
 
@@ -130,53 +132,14 @@ class PosOrder(models.Model):
         return orders
 
     def write(self, vals):
-        """Intercepta la actualizacion de ordenes POS (mesas ocupadas)"""
+        """Intercepta la actualizacion de ordenes POS (mesas ocupadas)
 
-        for order in self:
-            state = vals.get('state')
-            to_invoice = vals.get('to_invoice', order.to_invoice)
-
-            if state in ['paid', 'done'] and to_invoice and not order.siat_xml_factura:
-                _logger.info("=" * 100)
-                _logger.info(
-                    f"[WRITE-VALIDACION] Orden {order.name} requiere factura - Validando ANTES de confirmar pago")
-                _logger.info("=" * 100)
-
-                try:
-                    # Validar requisitos SIAT ANTES de confirmar
-                    vals_validacion = {
-                        'partner_id': order.partner_id.id,
-                        'company_id': order.company_id.id,
-                        'session_id': order.session_id.id,
-                        'user_id': order.user_id.id,
-                        'to_invoice': to_invoice,
-                        'lines': [(0, 0, {
-                            'product_id': line.product_id.id,
-                            'qty': line.qty,
-                            'price_unit': line.price_unit,
-                        }) for line in order.lines]
-                    }
-
-                    validation_result = order._validar_requisitos_siat(vals_validacion)
-                    if not validation_result['success']:
-                        _logger.error(f"[WRITE-VALIDACION] Validacion fallida: {validation_result['message']}")
-                        raise UserError(validation_result['message'])
-
-                    _logger.info("[WRITE-VALIDACION] ✓ Validaciones pasadas correctamente")
-
-                except UserError:
-                    # Re-lanzar UserError directamente
-                    raise
-                except Exception as e:
-                    error_msg = (
-                        f"ERROR DE VALIDACION SIAT\n\n"
-                        f"No se puede completar la venta con factura debido a:\n"
-                        f"{str(e)}\n\n"
-                        f"La venta ha sido bloqueada."
-                    )
-                    _logger.error(f"[WRITE-VALIDACION] Error critico: {error_msg}", exc_info=True)
-                    raise UserError(error_msg)
-
+        La validación SIAT que antes corría aquí (al pasar a 'paid'/'done')
+        se movió a _siat_check_before_paid(): aquí ocurría dentro de
+        action_pos_order_paid, que el core envuelve en un try/except que
+        solo registra el error en el log, así que no bloqueaba nada (la orden
+        quedaba en borrador con sus pagos y sin factura).
+        """
         result = super().write(vals)
 
         for order in self:
@@ -216,6 +179,53 @@ class PosOrder(models.Model):
                         except Exception as e:
                             _logger.error(f"[SYNC] Error: {str(e)}", exc_info=True)
         return result
+
+    # ------------------------------------------------------------------
+    # Verificación SIAT de SOLO LECTURA antes de cobrar
+    # ------------------------------------------------------------------
+    def _siat_check_before_paid(self):
+        """Verifica, sin escribir nada ni llamar al SIAT, que las órdenes con
+        factura que están por pasar a pagadas se pueden facturar: cliente,
+        sucursal, config SIAT (URLs/token), CUIS vigente, CUFD vigente y
+        productos homologados (_validar_requisitos_siat). Lanza UserError
+        con el motivo. Las ventas sin factura no se revisan.
+        """
+        for order in self:
+            if not order.to_invoice or order.siat_xml_factura:
+                continue
+            if order.state in ('paid', 'done', 'invoiced', 'cancel'):
+                continue
+            resultado = order._validar_requisitos_siat({
+                'partner_id': order.partner_id.id,
+                'company_id': order.company_id.id,
+                'session_id': order.session_id.id,
+                'user_id': order.user_id.id,
+                'to_invoice': True,
+                'lines': [(0, 0, {'product_id': line.product_id.id}) for line in order.lines],
+            })
+            if not resultado['success']:
+                _logger.warning("[SIAT-CHECK] Orden %s bloqueada: %s", order.name, resultado['message'])
+                raise UserError(resultado['message'])
+
+    def _process_saved_order(self, draft):
+        # Odoo 18 (point_of_sale, pos.order._process_saved_order) llama a
+        # action_pos_order_paid() dentro de un try/except Exception que solo
+        # registra el error en el log. Por eso la verificación SIAT corre
+        # aquí, antes de super(): el UserError sube hasta sync_from_ui,
+        # revierte toda la transacción y el POS lo muestra sin guardar la
+        # orden. Mismo patrón que rehalife_o18 (_rehalife_check_before_paid);
+        # rehalife_o18 depende de alpha_siat, así que su override corre
+        # primero y llama a este con super(): corren las dos verificaciones.
+        if not draft and self.state != 'cancel':
+            self._siat_check_before_paid()
+        return super()._process_saved_order(draft)
+
+    def action_pos_order_paid(self):
+        # Para las otras vías que pagan una orden (p. ej. el asistente de
+        # pago del backend). En el flujo del POS ya pasó por
+        # _process_saved_order; repetirla es barato (solo lectura).
+        self._siat_check_before_paid()
+        return super().action_pos_order_paid()
 
     def _generate_pos_order_invoice(self, *args, **kwargs):
         """Override: deja que Odoo cree, postee y reconcilie el invoice nativo
@@ -421,19 +431,20 @@ class PosOrder(models.Model):
                 'tipo': 'danger'
             }
 
-        # Validar CUFD
-        cufd = self._obtener_cufd_valido_por_company(company, sucursal)
-        if not cufd:
-            return {
-                'success': False,
-                'message': (
-                    'NO HAY CUFD VALIDO DISPONIBLE\n\n'
-                    'No se puede generar la factura porque no existe un CUFD valido.\n'
-                    'Por favor, sincronice el CUFD desde:\n'
-                    'Facturacion > Configuracion > SIAT > Sincronizar CUFD'
-                ),
-                'tipo': 'warning'
-            }
+        # Validar configuración SIAT (sudo: el ACL de la config es solo
+        # base.group_system y esto corre como el cajero; solo se lee)
+        config = self.env['alpha.siat.config'].sudo()._get_config_for_company(company)
+        mensaje_config = self._siat_faltantes_config(config)
+        if mensaje_config:
+            return {'success': False, 'message': mensaje_config, 'tipo': 'danger'}
+
+        # Validar CUIS y CUFD vigentes (solo lectura: nunca se piden al SIAT
+        # durante una venta; si no hay, la venta se detiene con el motivo)
+        try:
+            self.env['alpha.siat.cuis']._get_vigente_o_error(company, sucursal, config.modalidad)
+            self.env['alpha.siat.cufd']._get_vigente_o_error(company, sucursal, config.modalidad)
+        except UserError as e:
+            return {'success': False, 'message': str(e), 'tipo': 'warning'}
 
         # Validar productos homologados
         lines = vals.get('lines', [])
@@ -466,6 +477,36 @@ class PosOrder(models.Model):
             }
 
         return {'success': True, 'message': 'Validacion exitosa', 'tipo': 'success'}
+
+    @api.model
+    def _siat_faltantes_config(self, config):
+        """Mensaje de error si la config SIAT no permite facturar (o None).
+        Lo necesario para EMITIR: no revisa wsdl_codigos (solo se usa para
+        pedir CUIS/CUFD, que nunca se hace en la venta)."""
+        if not config:
+            return (
+                "No hay configuración SIAT para facturar.\n\n"
+                "Créela en SIAT Bolivia > Configurations y asígnela a la compañía "
+                "antes de facturar."
+            )
+        faltantes = []
+        if not (config.wsdl_compra_venta or '').strip():
+            faltantes.append("URL de facturación (wsdl_compra_venta)")
+        if not (config.token or '').strip():
+            faltantes.append("Token SIAT")
+        if not (config.codigo_sistema or '').strip():
+            faltantes.append("Código de sistema")
+        if not config.modalidad:
+            faltantes.append("Modalidad")
+        elif config.modalidad == '1' and not (config.url_firma or '').strip():
+            faltantes.append("URL del microservicio de firma (modalidad electrónica)")
+        if faltantes:
+            return (
+                "La configuración SIAT '%s' está incompleta: falta %s.\n\n"
+                "Complétela en SIAT Bolivia > Configurations antes de facturar."
+                % (config.display_name, ", ".join(faltantes))
+            )
+        return None
 
     def _es_modalidad_electronica(self):
         """Retorna True si la configuracion SIAT es modalidad Electronica En Linea"""
@@ -548,75 +589,27 @@ class PosOrder(models.Model):
             raise ValidationError(f"Error inesperado al firmar XML: {str(e)}")
 
     def _obtener_cufd_valido_por_company(self, company, sucursal=None):
-        """Obtiene un CUFD valido para la sucursal especificada (o la sucursal
-        por defecto de la compania si no se indica una)"""
+        """CUFD vigente para la sucursal indicada (o la sucursal por defecto
+        de la compañía). Usa el criterio único alpha.siat.cufd._get_vigente:
+        solo lectura (no marca 'expired') y nunca pide un CUFD al SIAT. Sin
+        CUFD vigente lanza UserError con el motivo."""
 
         if sucursal is None:
             sucursal = self.env['alpha.siat.sucursal'].get_default_sucursal(company)
 
-        _logger.info(f"Buscando CUFD valido para compania: {company.name} / sucursal: {sucursal.name}")
+        cufd_valido = self.env['alpha.siat.cufd']._get_vigente_o_error(company, sucursal)
 
-        cufd_model = self.env['alpha.siat.cufd']
-
-        # Buscar CUFD válido en estado 'valid', scoped a esta sucursal/PDV
-        cufd_valido = cufd_model.search([
-            ('company_id', '=', company.id),
-            ('codigo_sucursal', '=', sucursal.codigo_sucursal),
-            ('codigo_punto_venta', '=', sucursal.codigo_punto_venta),
-            ('state', '=', 'valid')
-        ], limit=1, order='fecha_vigencia desc')
-
-        if cufd_valido:
-            # Verificar que realmente esté vigente
-            now_utc = datetime.now(timezone.utc)
-            bolivia_tz = timezone(timedelta(hours=-4))
-            now_bolivia = now_utc.astimezone(bolivia_tz)
-
-            fecha_vigencia = cufd_valido.fecha_vigencia
-            if isinstance(fecha_vigencia, str):
-                fecha_vigencia = datetime.fromisoformat(fecha_vigencia.replace('Z', '+00:00'))
-
-            if not fecha_vigencia.tzinfo:
-                fecha_vigencia = fecha_vigencia.replace(tzinfo=timezone.utc)
-
-            fecha_vigencia_bolivia = fecha_vigencia.astimezone(bolivia_tz)
-
-            _logger.info(f"CUFD encontrado: {cufd_valido.cufd[:20]}...")
-            _logger.info(f"  Fecha actual Bolivia: {now_bolivia}")
-            _logger.info(f"  Fecha vigencia: {fecha_vigencia_bolivia}")
-
-            if now_bolivia < fecha_vigencia_bolivia:
-                tiempo_restante = fecha_vigencia_bolivia - now_bolivia
-                horas_restantes = tiempo_restante.total_seconds() / 3600
-
-                _logger.info(f"  ✓ CUFD VALIDO - Tiempo restante: {horas_restantes:.2f} horas")
-
-                # ADVERTENCIA si queda menos de 1 hora
-                if horas_restantes < 1:
-                    _logger.warning(
-                        f"⚠ CUFD proximo a expirar en {horas_restantes:.2f} horas - Se recomienda sincronizar nuevo CUFD")
-
-                return cufd_valido
-            else:
-                _logger.warning(f"⚠ CUFD expirado: {cufd_valido.cufd[:20]}...")
-                # Marcar como expirado
-                cufd_valido.write({'state': 'expired'})
-
-        _logger.error("✗ NO HAY CUFD VALIDO DISPONIBLE")
-
-        error_msg = (
-            "NO HAY CUFD VALIDO DISPONIBLE\n\n"
-            "No se puede generar la factura porque no existe un CUFD vigente.\n\n"
-            "Posibles causas:\n"
-            "• El CUFD expiró (vigencia de 24 horas)\n"
-            "• No se ha sincronizado un CUFD desde SIAT\n"
-            "• El último CUFD fue marcado como inválido\n\n"
-            "IMPORTANTE: Los CUFD tienen vigencia de 24 horas.\n"
-            "Se recomienda sincronizar diariamente al inicio de operaciones.\n\n"
-            "La venta no puede completarse hasta obtener un CUFD válido."
-        )
-
-        raise UserError(error_msg)
+        horas_restantes = (cufd_valido.fecha_vigencia - ahora_utc()).total_seconds() / 3600
+        _logger.info(
+            "CUFD vigente %s... para %s / %s: vence %s (hora de Bolivia), quedan %.2f h",
+            (cufd_valido.cufd or '')[:20], company.name, sucursal.name,
+            formato_bolivia(cufd_valido.fecha_vigencia), horas_restantes)
+        if horas_restantes < 1:
+            _logger.warning(
+                "CUFD de %s / %s vence en %.2f h: el cron debió renovarlo; revise "
+                "la acción planificada 'SIAT: Generate Daily CUFD'.",
+                company.name, sucursal.name, horas_restantes)
+        return cufd_valido
 
     def _resolver_siat_sucursal(self):
         """Resuelve y persiste la Sucursal SIAT de esta orden, según el
@@ -714,7 +707,8 @@ class PosOrder(models.Model):
 
             # Generar CUF dinamicamente CON LA FECHA/HORA EXACTA
             _logger.info("Generando CUF dinamico con fecha/hora sincronizada...")
-            cuf_resultado = self._generar_cuf_dinamico(numero_factura, ahora_bolivia, sucursal)
+            # El CUF usa el código de control del MISMO CUFD que va en el XML
+            cuf_resultado = self._generar_cuf_dinamico(numero_factura, ahora_bolivia, sucursal, cufd_record)
             cuf_generado = cuf_resultado['cuf']
 
             _logger.info(f"CUF generado: {cuf_generado}")
@@ -889,8 +883,9 @@ class PosOrder(models.Model):
             _logger.error(f"Error generando XML: {str(e)}", exc_info=True)
             return None
 
-    def _generar_cuf_dinamico(self, numero_factura, fecha_hora_bolivia, sucursal=None):
-        """Genera el CUF dinamicamente usando el generador de CUF"""
+    def _generar_cuf_dinamico(self, numero_factura, fecha_hora_bolivia, sucursal=None, cufd_record=None):
+        """Genera el CUF dinamicamente usando el generador de CUF, con el
+        código de control de cufd_record (el CUFD que va en el XML)."""
         self.ensure_one()
 
         try:
@@ -899,7 +894,8 @@ class PosOrder(models.Model):
                 company_id=self.company_id.id,
                 numero_factura=numero_factura,
                 fecha_hora_emision=fecha_hora_bolivia,  # NUEVO PARAMETRO
-                sucursal=sucursal or self._resolver_siat_sucursal()
+                sucursal=sucursal or self._resolver_siat_sucursal(),
+                cufd_record=cufd_record,
             )
 
             if resultado and resultado.get('cuf'):
@@ -961,23 +957,15 @@ class PosOrder(models.Model):
 
             sucursal = self._resolver_siat_sucursal()
 
-            # Obtener CUIS válido
-            cuis_model = self.env['alpha.siat.cuis']
+            # CUIS vigente (solo lectura: durante una venta nunca se pide al
+            # SIAT; lo renuevan el cron o el botón de la sucursal)
             try:
-                cuis = cuis_model.get_or_fetch_cuis(company, sucursal=sucursal, codigo_modalidad=int(config.modalidad))
-                _logger.info(f"CUIS obtenido: {cuis[:20]}...")
-            except Exception as e:
-                error_msg = (
-                    f"ERROR OBTENIENDO CUIS\n\n"
-                    f"No se pudo obtener el codigo CUIS de SIAT.\n"
-                    f"Error: {str(e)}\n\n"
-                    f"Verifique:\n"
-                    f"1. Que la configuracion SIAT sea correcta\n"
-                    f"2. Que tenga conexion a internet\n"
-                    f"3. Que el token de SIAT sea valido"
-                )
-                _logger.error(error_msg)
-                raise ValidationError(error_msg)
+                cuis = self.env['alpha.siat.cuis']._get_vigente_o_error(
+                    company, sucursal, config.modalidad).cuis
+                _logger.info(f"CUIS vigente: {cuis[:20]}...")
+            except UserError as e:
+                _logger.error("Sin CUIS vigente: %s", e)
+                raise ValidationError(str(e))
 
             # Enviar factura
             _logger.info("Iniciando envio de factura a SIAT...")

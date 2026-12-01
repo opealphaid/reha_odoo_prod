@@ -11,6 +11,8 @@ from datetime import datetime, timezone, timedelta
 import os
 from odoo.modules.module import get_module_path
 
+from .siat_fechas import vigencia_siat_a_utc
+
 _logger = logging.getLogger(__name__)
 class SiatClient(models.AbstractModel):
     _name = "alpha.siat.client"
@@ -128,11 +130,16 @@ class SiatClient(models.AbstractModel):
             combined = mensajes_text or self._extract_soap_fault(r.text) or r.text
             return {"error": True, "http_status": r.status_code,
                     "mensajes": f"No 'codigo' in SIAT response. Details: {combined}", "raw": r.text}
-        parsed_fecha = None
+        # fechaVigencia = momento exacto en que VENCE el CUIS, con zona
+        # (ej. "...T11:23:49.933-04:00"). Se guarda en UTC naive (formato
+        # de Odoo); antes se le quitaba la zona y quedaba corrida 4 h.
         try:
-            parsed_fecha = parser.parse(fecha).strftime("%Y-%m-%d %H:%M:%S") if fecha else None
-        except Exception:
-            parsed_fecha = fecha
+            parsed_fecha = vigencia_siat_a_utc(fecha)
+        except ValueError as e:
+            _logger.error("CUIS %s: fechaVigencia inválida: %s", codigo, e)
+            return {"error": True, "http_status": r.status_code,
+                    "mensajes": f"El SIAT devolvió el CUIS sin una fechaVigencia válida: {e}",
+                    "raw": r.text}
 
         return {"error": False, "codigo": codigo, "vigencia": parsed_fecha, "mensajes": mensajes_text or '',
                 "raw": r.text}
@@ -270,12 +277,20 @@ class SiatClient(models.AbstractModel):
                 "raw": r.text
             }
 
-        # Parse date
-        parsed_fecha = None
+        # fechaVigencia = momento exacto en que VENCE el CUFD (24 h después
+        # de emitido), con zona (ej. "...T11:23:49.933-04:00"). Se guarda en
+        # UTC naive (formato de Odoo); antes se le quitaba la zona y quedaba
+        # corrida 4 h.
         try:
-            parsed_fecha = parser.parse(fecha).strftime("%Y-%m-%d %H:%M:%S") if fecha else None
-        except Exception:
-            parsed_fecha = fecha
+            parsed_fecha = vigencia_siat_a_utc(fecha)
+        except ValueError as e:
+            _logger.error("CUFD %s: fechaVigencia inválida: %s", codigo, e)
+            return {
+                "error": True,
+                "http_status": r.status_code,
+                "mensajes": f"El SIAT devolvió el CUFD sin una fechaVigencia válida: {e}",
+                "raw": r.text
+            }
 
         return {
             "error": False,

@@ -7,6 +7,8 @@ from odoo import models, fields, api, _
 from odoo.exceptions import UserError, ValidationError
 import base64
 
+from .siat_fechas import formato_bolivia
+
 _logger = logging.getLogger(__name__)
 
 
@@ -518,14 +520,12 @@ class AccountMove(models.Model):
         # 7.5 Validar/resolver Sucursal SIAT (por usuario) antes de seguir
         self._resolver_siat_sucursal()
 
-        # 8. Validar CUFD
-        cufd_record = self._obtener_cufd_valido_invoice()
-        if not cufd_record:
-            raise UserError(
-                "NO HAY CUFD VALIDO\n\n"
-                "No se puede generar la factura sin un CUFD vigente.\n\n"
-                "Sincronice el CUFD en: Facturación > Configuración > SIAT > Sincronizar CUFD"
-            )
+        # 8. Validar CUIS y CUFD vigentes (solo lectura: nunca se piden al
+        # SIAT al facturar; UserError con la sucursal, el vencimiento y dónde
+        # generarlos)
+        sucursal = self._resolver_siat_sucursal()
+        self.env['alpha.siat.cuis']._get_vigente_o_error(self.company_id, sucursal)
+        self.env['alpha.siat.cufd']._get_vigente_o_error(self.company_id, sucursal)
 
         # 9. Validar que tenga líneas
         if not self.invoice_line_ids:
@@ -550,38 +550,14 @@ class AccountMove(models.Model):
         return sucursal
 
     def _obtener_cufd_valido_invoice(self):
-        """Obtiene un CUFD válido para la Sucursal SIAT de esta factura"""
+        """CUFD vigente para la Sucursal SIAT de esta factura. Criterio único
+        alpha.siat.cufd._get_vigente: solo lectura (no marca 'expired') y
+        nunca pide un CUFD al SIAT. Sin CUFD vigente lanza UserError."""
         sucursal = self.siat_sucursal_id or self.env['alpha.siat.sucursal'].get_sucursal_for_user(self.company_id)
-
-        cufd_model = self.env['alpha.siat.cufd']
-        cufd_valido = cufd_model.search([
-            ('company_id', '=', self.company_id.id),
-            ('codigo_sucursal', '=', sucursal.codigo_sucursal),
-            ('codigo_punto_venta', '=', sucursal.codigo_punto_venta),
-            ('state', '=', 'valid')
-        ], limit=1, order='fecha_vigencia desc')
-
-        if cufd_valido:
-            now_utc = datetime.now(timezone.utc)
-            bolivia_tz = timezone(timedelta(hours=-4))
-            now_bolivia = now_utc.astimezone(bolivia_tz)
-
-            fecha_vigencia = cufd_valido.fecha_vigencia
-            if isinstance(fecha_vigencia, str):
-                fecha_vigencia = datetime.fromisoformat(fecha_vigencia.replace('Z', '+00:00'))
-            if not fecha_vigencia.tzinfo:
-                fecha_vigencia = fecha_vigencia.replace(tzinfo=timezone.utc)
-
-            fecha_vigencia_bolivia = fecha_vigencia.astimezone(bolivia_tz)
-
-            if now_bolivia < fecha_vigencia_bolivia:
-                _logger.info(f"✓ CUFD válido encontrado: {cufd_valido.cufd[:20]}...")
-                return cufd_valido
-            else:
-                cufd_valido.write({'state': 'expired'})
-
-        _logger.error("✗ NO HAY CUFD VALIDO DISPONIBLE")
-        return None
+        cufd_valido = self.env['alpha.siat.cufd']._get_vigente_o_error(self.company_id, sucursal)
+        _logger.info("✓ CUFD vigente %s... (vence %s, hora de Bolivia)",
+                     (cufd_valido.cufd or '')[:20], formato_bolivia(cufd_valido.fecha_vigencia))
+        return cufd_valido
 
     def _obtener_numero_factura_invoice(self):
         """Obtiene el siguiente número de factura para SIAT, correlativo por
@@ -594,8 +570,9 @@ class AccountMove(models.Model):
         _logger.info(f"Número de factura SIAT asignado: {siguiente_numero} (sucursal: {sucursal.name})")
         return siguiente_numero
 
-    def _generar_cuf_dinamico_invoice(self, numero_factura, fecha_hora_bolivia):
-        """Genera el CUF para la factura"""
+    def _generar_cuf_dinamico_invoice(self, numero_factura, fecha_hora_bolivia, cufd_record=None):
+        """Genera el CUF para la factura, con el código de control de
+        cufd_record (el CUFD que va en el XML)."""
         self.ensure_one()
 
         try:
@@ -604,7 +581,8 @@ class AccountMove(models.Model):
                 company_id=self.company_id.id,
                 numero_factura=numero_factura,
                 fecha_hora_emision=fecha_hora_bolivia,
-                sucursal=self._resolver_siat_sucursal()
+                sucursal=self._resolver_siat_sucursal(),
+                cufd_record=cufd_record,
             )
 
             if resultado and resultado.get('cuf'):
@@ -658,7 +636,7 @@ class AccountMove(models.Model):
             ahora_bolivia = ahora_utc.astimezone(bolivia_tz)
 
             # Generar CUF
-            cuf_resultado = self._generar_cuf_dinamico_invoice(numero_factura, ahora_bolivia)
+            cuf_resultado = self._generar_cuf_dinamico_invoice(numero_factura, ahora_bolivia, cufd_record)
             cuf_generado = cuf_resultado['cuf']
 
             leyenda = self._obtener_leyenda_aleatoria_invoice()
@@ -962,9 +940,9 @@ class AccountMove(models.Model):
 
             sucursal = self._resolver_siat_sucursal()
 
-            # Obtener CUIS
-            cuis_model = self.env['alpha.siat.cuis']
-            cuis = cuis_model.get_or_fetch_cuis(company, sucursal=sucursal, codigo_modalidad=int(config.modalidad))
+            # CUIS vigente (solo lectura: al facturar nunca se pide al SIAT)
+            cuis = self.env['alpha.siat.cuis']._get_vigente_o_error(
+                company, sucursal, config.modalidad).cuis
 
             # Enviar factura
             client = self.env['alpha.siat.client'].sudo()

@@ -1162,8 +1162,13 @@ class ResCompany(models.Model):
         self.ensure_one()
 
         # Llamar al generador de CUF
+        # El CUF exige el CUFD con el que se arma (su código de control):
+        # se usa el vigente de la sucursal por defecto, sin pedir uno al SIAT.
+        sucursal = self.env['alpha.siat.sucursal'].get_default_sucursal(self)
+        cufd_record = self.env['alpha.siat.cufd']._get_vigente_o_error(self, sucursal)
         cuf_generator = self.env['alpha.siat.cuf.generator']
-        resultado = cuf_generator.generar_cuf(company_id=self.id, numero_factura=1)
+        resultado = cuf_generator.generar_cuf(company_id=self.id, numero_factura=1,
+                                              sucursal=sucursal, cufd_record=cufd_record)
 
         # Mostrar notificación con el CUF generado
         return {
