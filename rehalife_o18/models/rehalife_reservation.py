@@ -4,6 +4,8 @@ from datetime import timedelta
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
+from .rehalife_sync_lock import buscar_para_crear, es_error_de_concurrencia
+
 _logger = logging.getLogger(__name__)
 
 # Estados de los que una reserva ya no sale: sync_from_nextjs no los pisa.
@@ -596,16 +598,10 @@ class RehalifeReservation(models.Model):
         if not external_id:
             raise UserError('external_id es requerido para sincronizar una reserva.')
 
-        # Buscar el partner por su ID externo de Rehalife
-        partner = self.env['res.partner'].search(
-            [('rehalife_external_id', '=', vals.get('patient_external_id'))],
-            limit=1,
-        )
-        if not partner:
-            raise UserError(
-                f'Paciente con ID {vals.get("patient_external_id")} no encontrado en Odoo. '
-                'Sincroniza primero el paciente.'
-            )
+        # Paciente: incluye archivados; si no está en Odoo lo trae del backend
+        # (Fase 2, P3-A). Ver res.partner._rehalife_obtener_paciente.
+        partner = self.env['res.partner']._rehalife_obtener_paciente(
+            vals.get('patient_external_id'))
 
         # Mapeo de valores
         write_vals = {
@@ -635,8 +631,10 @@ class RehalifeReservation(models.Model):
         if branch:
             write_vals['branch_id'] = branch.id
 
-        # Buscar si ya existe
-        existing = self.search([('external_id', '=', external_id)], limit=1)
+        # Buscar si ya existe. Con bloqueo por external_id si no está: webhook,
+        # lote e importación simultáneos no crean dos veces la misma reserva.
+        existing = buscar_para_crear(
+            self.env, self._name, 'external_id', external_id, 'reservation')
 
         if existing:
             new_status = write_vals['status']
@@ -683,6 +681,9 @@ class RehalifeReservation(models.Model):
             }
         else:
             write_vals['external_id'] = external_id
+            # Llega ya cancelada (importación o webhook perdido): no es cobrable.
+            if write_vals['status'] in ('CANCELLED', 'NO_SHOW'):
+                write_vals['invoice_status'] = 'cancelled'
             new_rec = self.create(write_vals)
             _logger.info('[Webhook] Reserva creada: %s', external_id)
             return {
@@ -726,6 +727,10 @@ class RehalifeReservation(models.Model):
                     'error': None,
                 })
             except Exception as e:
+                if es_error_de_concurrencia(e):
+                    # Otra transacción creó un registro en paralelo: se
+                    # reintenta el lote completo (es idempotente).
+                    raise
                 _logger.warning(
                     '[Webhook] Lote: no se pudo sincronizar la reserva %s: %s',
                     external_id, str(e),
@@ -736,109 +741,103 @@ class RehalifeReservation(models.Model):
                 })
         return results
 
-    @api.model
-    def import_from_nextjs(self, raw: dict):
-        """
-        Importa una reserva desde el JSON crudo de GET /reservations.
-        Aplica idempotencia: no duplica, no pisa estados avanzados.
-        """
-        external_id = raw.get('id')
-        if not external_id:
-            raise UserError('La reserva no tiene id.')
-
-        if raw.get('status') != 'COMPLETED':
-            return {'action': 'skipped', 'external_id': external_id, 'reason': 'not_completed'}
-
+    @staticmethod
+    def _nextjs_vals_desde_backend(raw):
+        """Convierte una reserva de GET /reservations (forma del backend) al
+        payload del webhook /rehalife/reservation/sync (el mismo que arma
+        Next en toSyncReservationDto). Así la importación pasa por
+        sync_from_nextjs y por el override de rehalife_seguros."""
         patient = raw.get('patient') or {}
-        patient_ext_id = patient.get('id')
-        if not patient_ext_id:
-            raise UserError('La reserva %s no tiene patient.id.' % external_id)
-
-        partner = self.env['res.partner'].search(
-            [('rehalife_external_id', '=', str(patient_ext_id))], limit=1,
-        )
-        if not partner:
-            raise UserError(
-                'Paciente con ID %s no encontrado en Odoo. Sincroniza primero los pacientes.'
-                % patient_ext_id
-            )
-
         doctor = raw.get('doctor') or {}
-        write_vals = {
-            'partner_id': partner.id,
-            'reservation_date': raw.get('date'),
-            'reservation_time': raw.get('time'),
-            'status': 'COMPLETED',
+        branch = raw.get('branch') or {}
+        insurer = raw.get('insuranceProvider') or {}
+        vals = {
+            'external_id': raw.get('id'),
+            'patient_external_id': patient.get('id'),
+            'date': (raw.get('date') or '')[:10] or False,
+            'time': raw.get('time'),
+            'status': raw.get('status') or 'PENDING',
             'attention_type': raw.get('attentionType'),
             'sub_specialty': raw.get('subSpecialtyName'),
             'service_type_external_id': raw.get('serviceTypeId'),
             'service_type_name': raw.get('serviceType'),
-            'branch_name': raw.get('branchName'),
+            'branch_external_id': raw.get('branchId') or branch.get('id'),
+            'branch_name': raw.get('branchName') or branch.get('name'),
             'doctor_name': doctor.get('fullName'),
             'notes': raw.get('notes'),
             'diagnosis': raw.get('diagnosis'),
+            'modality_type': raw.get('modalityType'),
+            'insurance_provider_external_id': (
+                insurer.get('id') if isinstance(insurer, dict) else None
+            ) or raw.get('insuranceProviderId'),
         }
-        write_vals.update(self._core_oct2026_vals(
-            raw,
-            ('endTime', 'durationMinutes', 'environmentId', 'environmentName'),
-        ))
+        # Solo las claves que vienen (mismo criterio que _core_oct2026_vals).
+        for origen, destino in (('endTime', 'end_time'),
+                                ('durationMinutes', 'duration_minutes'),
+                                ('environmentId', 'environment_external_id'),
+                                ('environmentName', 'environment_name')):
+            if origen in raw:
+                vals[destino] = raw.get(origen)
+        return vals
 
-        branch_raw = raw.get('branch') or {}
-        branch = self.env['rehalife.branch'].sudo()._get_or_create_from_external(
-            raw.get('branchId') or branch_raw.get('id'),
-            raw.get('branchName') or branch_raw.get('name'),
-        )
+    @api.model
+    def import_from_nextjs(self, raw: dict):
+        """
+        Importa una reserva de GET /reservations, de CUALQUIER estado (Fase 2,
+        P4-A). La convierte al formato del webhook y llama a sync_from_nextjs:
+        mismo paciente a demanda, misma protección de estados finales, mismo
+        override de rehalife_seguros (modalidad, aseguradora, NC solo en
+        COMPLETED de seguro).
+
+        Idempotente: no duplica (bloqueo por external_id) y no toca reservas
+        ya pagadas o facturadas en Odoo. Pago (lógica de siempre): si el
+        backend la da por pagada con monto > 0, se crea pagada o pasa de
+        pendiente a pagada con paid_amount.
+        """
+        external_id = raw.get('id')
+        if not external_id:
+            raise UserError('La reserva no tiene id.')
+        patient = raw.get('patient') or {}
+        if not patient.get('id'):
+            raise UserError('La reserva %s no tiene patient.id.' % external_id)
+
+        existing = buscar_para_crear(
+            self.env, self._name, 'external_id', external_id, 'reservation')
+        if existing:
+            # Nunca pisar si Odoo ya generó una factura o avanzó a invoiced
+            if existing.invoice_id or existing.invoice_status == 'invoiced':
+                _logger.info('[ImportReservations] Omitida %s (ya facturada en Odoo)', external_id)
+                return {'action': 'skipped', 'external_id': external_id, 'reason': 'already_invoiced'}
+            # Ya está pagada en Odoo, no tocar
+            if existing.invoice_status == 'paid':
+                _logger.info('[ImportReservations] Omitida %s (ya pagada)', external_id)
+                return {'action': 'skipped', 'external_id': external_id, 'reason': 'already_paid'}
+
+        result = self.sync_from_nextjs(self._nextjs_vals_desde_backend(raw))
+        record = self.browse(result.get('id'))
 
         paid = raw.get('paid')
         try:
             paid_amount_val = float(raw.get('paidAmount') or 0)
         except (TypeError, ValueError):
             paid_amount_val = 0.0
+        pagada_en_backend = paid is True and paid_amount_val > 0
 
-        target_status = 'paid' if (paid is True and paid_amount_val > 0) else 'pending'
-
-        existing = self.search([('external_id', '=', external_id)], limit=1)
-
-        if existing:
-            # Completar la sucursal si faltaba. No altera el resultado ('action')
-            # que se devuelve abajo: el wizard cuenta por esos valores.
-            if branch and not existing.branch_id:
-                existing.write({'branch_id': branch.id})
-                _logger.info('[ImportReservations] Sucursal asignada a %s: %s', external_id, branch.name)
-
-            # Nunca pisar si Odoo ya generó una factura o avanzó a invoiced
-            if existing.invoice_id or existing.invoice_status == 'invoiced':
-                _logger.info('[ImportReservations] Omitida %s (ya facturada en Odoo)', external_id)
-                return {'action': 'skipped', 'external_id': external_id, 'reason': 'already_invoiced'}
-
-            # Ya está pagada en Odoo, no tocar
-            if existing.invoice_status == 'paid':
-                _logger.info('[ImportReservations] Omitida %s (ya pagada)', external_id)
-                return {'action': 'skipped', 'external_id': external_id, 'reason': 'already_paid'}
-
-            # Pendiente en Odoo, pero el backend dice que ya fue pagada → actualizar
-            if existing.invoice_status == 'pending' and target_status == 'paid':
-                update_vals = {'invoice_status': 'paid'}
-                if paid_amount_val > 0:
-                    update_vals['paid_amount'] = paid_amount_val
-                existing.write(update_vals)
+        sync_action = result.get('action')
+        if pagada_en_backend and record and record.invoice_status in ('pending', 'cancelled') \
+                and (sync_action == 'created' or record.invoice_status == 'pending'):
+            record.write({'invoice_status': 'paid', 'paid_amount': paid_amount_val})
+            if sync_action != 'created':
                 _logger.info('[ImportReservations] Actualizada a pagada: %s', external_id)
-                return {'action': 'updated_to_paid', 'external_id': external_id, 'id': existing.id}
+                return {'action': 'updated_to_paid', 'external_id': external_id, 'id': record.id}
 
-            _logger.info('[ImportReservations] Omitida %s (ya existe sin cambios)', external_id)
-            return {'action': 'skipped', 'external_id': external_id, 'reason': 'already_exists'}
-
-        # Crear nueva reserva
-        write_vals['external_id'] = external_id
-        write_vals['invoice_status'] = target_status
-        if paid_amount_val > 0:
-            write_vals['paid_amount'] = paid_amount_val
-        if branch:
-            write_vals['branch_id'] = branch.id
-
-        new_rec = self.create(write_vals)
-        _logger.info('[ImportReservations] Creada: %s (invoice_status=%s)', external_id, target_status)
-        return {'action': 'created', 'external_id': external_id, 'id': new_rec.id}
+        if sync_action == 'created':
+            _logger.info('[ImportReservations] Creada: %s (status=%s, invoice_status=%s)',
+                         external_id, record.status, record.invoice_status)
+            return {'action': 'created', 'external_id': external_id, 'id': record.id}
+        if sync_action == 'ignored_terminal':
+            return {'action': 'skipped', 'external_id': external_id, 'reason': 'terminal'}
+        return {'action': 'updated', 'external_id': external_id, 'id': record.id}
 
     @api.model
     def _backfill_branch_id(self):

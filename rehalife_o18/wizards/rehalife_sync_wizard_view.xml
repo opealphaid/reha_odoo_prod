@@ -9,6 +9,10 @@
                 <group invisible="state == 'done'">
                     <field name="sync_cities"/>
                     <field name="sync_patients"/>
+                    <field name="patient_mode" widget="radio"
+                           invisible="not sync_patients"/>
+                    <field name="recent_days"
+                           invisible="not sync_patients or patient_mode != 'recent'"/>
                 </group>
                 <group invisible="state != 'done'" string="Resultado">
                     <field name="result_message" readonly="1" nolabel="1"/>

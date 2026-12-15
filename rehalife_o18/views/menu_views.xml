@@ -78,9 +78,9 @@
               sequence="26"
               action="action_rehalife_services_template_wizard"/>
 
-    <!-- Importar Reservas Completadas (respaldo) -->
+    <!-- Importar Reservas (respaldo, cualquier estado; Fase 2 2026-12) -->
     <menuitem id="menu_rehalife_import_reservations"
-              name="Importar Reservas Completadas"
+              name="Importar Reservas"
               parent="menu_rehalife_sync_root"
               sequence="25"
               action="action_rehalife_import_reservations_wizard"/>

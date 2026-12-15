@@ -5,17 +5,32 @@
         <field name="name">rehalife.import.reservations.wizard.form</field>
         <field name="model">rehalife.import.reservations.wizard</field>
         <field name="arch" type="xml">
-            <form string="Importar Reservas Completadas">
+            <form string="Importar Reservas">
                 <group invisible="state == 'done'">
-                    <field name="date_from"/>
-                    <field name="date_to"/>
+                    <group string="Rango de fechas (fecha de la reserva)">
+                        <field name="date_from"/>
+                        <field name="date_to"/>
+                    </group>
+                    <group string="Estados a importar">
+                        <field name="include_pending"/>
+                        <field name="include_in_room"/>
+                        <field name="include_in_consultation"/>
+                        <field name="include_completed"/>
+                        <field name="include_cancelled"/>
+                        <field name="include_no_show"/>
+                    </group>
                 </group>
+                <div class="text-muted" invisible="state == 'done'">
+                    Trae las reservas del backend y las crea o actualiza en Odoo
+                    (paciente, ciudad y aseguradora incluidos si faltan). Repetirla
+                    no duplica nada y no toca las reservas pagadas o facturadas en Odoo.
+                </div>
                 <group invisible="state != 'done'" string="Resultado">
                     <field name="result_message" readonly="1" nolabel="1"/>
                 </group>
                 <footer>
                     <button name="action_import"
-                            string="Importar Reservas Completadas"
+                            string="Importar Reservas"
                             type="object"
                             class="btn-primary"
                             invisible="state == 'done'"/>
@@ -29,7 +44,7 @@
     </record>
 
     <record id="action_rehalife_import_reservations_wizard" model="ir.actions.act_window">
-        <field name="name">Importar Reservas Completadas</field>
+        <field name="name">Importar Reservas</field>
         <field name="res_model">rehalife.import.reservations.wizard</field>
         <field name="view_mode">form</field>
         <field name="target">new</field>

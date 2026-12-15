@@ -3,6 +3,8 @@ import logging
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
+from odoo.addons.rehalife_o18.models.rehalife_sync_lock import bloquear_external_id
+
 _logger = logging.getLogger(__name__)
 
 # Estados de la reserva a partir de los cuales se genera la Nota de
@@ -427,9 +429,22 @@ class RehalifeReservation(models.Model):
         # Estado ANTES del sync: un CANCELLED repetido sobre una reserva ya
         # cancelada no llega como 'ignored_terminal' desde rehalife_o18 (mismo
         # estado → 'updated'), así que sin esto se volvería a procesar.
+        # Bloqueo por external_id ANTES de leer el estado previo (reentrante:
+        # rehalife_o18 vuelve a tomarlo). Ver rehalife_sync_lock.
+        if vals.get('external_id'):
+            bloquear_external_id(self.env.cr, 'reservation', vals.get('external_id'))
         previo = self.search([('external_id', '=', vals.get('external_id'))], limit=1)
         status_previo = previo.status if previo else False
         fecha_previa = previo.reservation_date if previo else False
+
+        # Aseguradora (Fase 2): incluye archivadas y, si no está en Odoo, la
+        # trae del backend. Se resuelve ANTES del super(): si el backend no
+        # responde, la reserva falla entera en vez de quedar como particular.
+        modality_type = vals.get('modality_type')
+        aseguradora = self.env['res.partner']
+        if modality_type == 'SEGURO' and vals.get('insurance_provider_external_id'):
+            aseguradora = self.env['res.partner']._rehalife_obtener_aseguradora(
+                vals.get('insurance_provider_external_id'))
 
         result = super().sync_from_nextjs(vals)
 
@@ -461,21 +476,12 @@ class RehalifeReservation(models.Model):
             )
             record.pedido_marco_id = False
 
-        modality_type = vals.get('modality_type')
         if not modality_type:
             return result
 
         record = self.browse(result.get('id'))
         if not record:
             return result
-
-        aseguradora = self.env['res.partner']
-        if modality_type == 'SEGURO':
-            provider_ext_id = vals.get('insurance_provider_external_id')
-            if provider_ext_id:
-                aseguradora = self.env['res.partner'].search(
-                    [('rehalife_external_id', '=', provider_ext_id)], limit=1,
-                )
 
         record.write({
             'modalidad': 'seguro' if modality_type == 'SEGURO' else 'particular',

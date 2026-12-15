@@ -4,6 +4,8 @@ import json
 from odoo import http
 from odoo.http import request
 
+from ..models.rehalife_sync_lock import es_error_de_concurrencia
+
 _logger = logging.getLogger(__name__)
 
 WEBHOOK_TOKEN_KEY = 'rehalife.webhook_token'
@@ -52,6 +54,12 @@ class RehalifeReservationController(http.Controller):
             result = request.env['rehalife.reservation'].sudo().sync_from_nextjs(body)
             return request.make_json_response({'success': True, **result})
         except Exception as e:
+            if es_error_de_concurrencia(e):
+                # Otra petición creó el mismo registro en paralelo: que Odoo
+                # reintente la petición completa (ver rehalife_sync_lock).
+                raise
+            # Nada a medias: sin esto se confirmaba lo escrito antes del error.
+            request.env.cr.rollback()
             _logger.error('[Webhook] Error sync reserva: %s', str(e))
             return request.make_json_response(
                 {'success': False, 'message': str(e)}, status=500
@@ -96,6 +104,9 @@ class RehalifeReservationController(http.Controller):
             results = request.env['rehalife.reservation'].sudo().sync_batch_from_nextjs(items)
             return request.make_json_response({'success': True, 'results': results})
         except Exception as e:
+            if es_error_de_concurrencia(e):
+                raise
+            request.env.cr.rollback()
             _logger.error('[Webhook] Error sync lote de reservas: %s', str(e))
             return request.make_json_response(
                 {'success': False, 'message': str(e)}, status=500
