@@ -129,7 +129,7 @@
                                 <div class="o_setting_right_pane">
                                     <span class="o_form_label">Pacientes</span>
                                     <div class="text-muted">
-                                        Importa todos los pacientes desde el backend
+                                        Importa pacientes desde el backend (solo nuevos, recientes o todos)
                                     </div>
                                     <div class="mt8">
                                         <button string="Importar Pacientes"

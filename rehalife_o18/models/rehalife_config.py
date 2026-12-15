@@ -117,22 +117,16 @@ class RehalifeConfig(models.TransientModel):
         }
 
     def action_sync_patients(self):
-        """Importa pacientes desde el backend."""
+        """Abre el asistente de sincronización solo con pacientes, para elegir
+        el modo (Solo nuevos por defecto). Antes importaba todos directamente."""
         self.action_save()
-        result = self.env['res.partner'].sync_patients_from_backend()
         return {
-            'type': 'ir.actions.client',
-            'tag': 'display_notification',
-            'params': {
-                'title': 'Pacientes sincronizados',
-                'message': '%d creados, %d actualizados, %d omitidos, '
-                           '%d con datos incompletos.' % (
-                    result['created'], result['updated'], result['skipped'],
-                    result.get('incomplete', 0),
-                ),
-                'type': 'success',
-                'sticky': False,
-            },
+            'type': 'ir.actions.act_window',
+            'name': 'Importar Pacientes',
+            'res_model': 'rehalife.sync.wizard',
+            'view_mode': 'form',
+            'target': 'new',
+            'context': {'default_sync_cities': False, 'default_sync_patients': True},
         }
 
     def action_sync_service_types(self):

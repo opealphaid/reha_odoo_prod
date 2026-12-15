@@ -86,7 +86,10 @@ class RehalifeAPI(models.AbstractModel):
             'Accept': 'application/json',
         }
 
-    def _request(self, method, endpoint, data=None, retry=True):
+    def _request(self, method, endpoint, data=None, retry=True, not_found_ok=False):
+        """Llamada al backend. Con `not_found_ok=True`, un 404 devuelve None en
+        vez de lanzar (para distinguir "no existe / fue borrado" de "el
+        backend no responde")."""
         base_url = self._get_base_url()
         url = '%s%s' % (base_url, endpoint)
         headers = self._get_headers()
@@ -98,7 +101,11 @@ class RehalifeAPI(models.AbstractModel):
                 ICP = self.env['ir.config_parameter'].sudo()
                 ICP.set_param('rehalife.jwt_token', '')
                 ICP.set_param('rehalife.jwt_token_expiry', '')
-                return self._request(method, endpoint, data=data, retry=False)
+                return self._request(method, endpoint, data=data, retry=False,
+                                     not_found_ok=not_found_ok)
+
+            if response.status_code == 404 and not_found_ok:
+                return None
 
             if not response.ok:
                 # Intentar parsear el cuerpo JSON del error
@@ -150,6 +157,22 @@ class RehalifeAPI(models.AbstractModel):
         data = result.get('data')
         return data if isinstance(data, dict) else {}
 
+    def get_patient_or_none(self, user_id):
+        """GET /users/{id}: el dict del paciente, o None si el backend responde
+        404 (borrado o inexistente). Si el backend no responde, lanza UserError.
+        Un usuario que no es PATIENT cuenta como inexistente."""
+        result = self._request('GET', '/users/%s' % user_id, not_found_ok=True)
+        if result is None:
+            return None
+        data = result.get('data')
+        if not isinstance(data, dict) or not data.get('id'):
+            return None
+        if data.get('role') and data.get('role') != 'PATIENT':
+            _logger.warning('Rehalife: el usuario %s no es paciente (rol %s).',
+                            user_id, data.get('role'))
+            return None
+        return data
+
     def update_patient(self, user_id, vals):
         return self._request('PUT', '/users/%s' % user_id, data=vals)
 
@@ -177,6 +200,14 @@ class RehalifeAPI(models.AbstractModel):
         """GET /cities/:id — Retorna una ciudad por su ID externo."""
         result = self._request('GET', '/cities/%s' % city_id)
         return result.get('data', {})
+
+    def get_city_or_none(self, city_id):
+        """GET /cities/:id — la ciudad, o None si el backend responde 404."""
+        result = self._request('GET', '/cities/%s' % city_id, not_found_ok=True)
+        if result is None:
+            return None
+        data = result.get('data')
+        return data if isinstance(data, dict) and data.get('id') else None
 
     def create_city(self, vals):
         """POST /cities — Crea una ciudad en el backend."""
@@ -211,9 +242,16 @@ class RehalifeAPI(models.AbstractModel):
             }
         )
 
-    def get_completed_reservations(self, date_from, date_to):
-        """GET /reservations?startDate=...&endDate=...&status=COMPLETED"""
-        endpoint = '/reservations?startDate=%s&endDate=%s&status=COMPLETED' % (date_from, date_to)
+    def get_reservations(self, date_from, date_to, status=None):
+        """GET /reservations?startDate=...&endDate=...[&status=X]
+
+        `status` admite UN solo valor (el backend responde 400 con
+        "PENDING,COMPLETED"; verificado por curl contra TESTING, 2026-12-15).
+        Sin `status` trae todos los estados del rango; la lista no viene
+        paginada."""
+        endpoint = '/reservations?startDate=%s&endDate=%s' % (date_from, date_to)
+        if status:
+            endpoint += '&status=%s' % status
         result = self._request('GET', endpoint)
         return result.get('data', [])
 

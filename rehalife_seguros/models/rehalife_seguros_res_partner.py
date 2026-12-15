@@ -3,6 +3,8 @@ import logging
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
+from odoo.addons.rehalife_o18.models.rehalife_sync_lock import buscar_para_crear
+
 _logger = logging.getLogger(__name__)
 
 
@@ -92,47 +94,115 @@ class ResPartner(models.Model):
         }
 
     @api.model
+    def _rehalife_upsert_aseguradora_desde_backend(self, p, tipo_nit=None):
+        """Crea o actualiza la aseguradora (is_aseguradora=True) con los datos
+        del backend (GET /insurance-providers o /insurance-providers/{id}).
+        Lo usan la sincronización manual y la reserva de seguro que llega con
+        una aseguradora que no está en Odoo (Fase 2).
+
+        - Busca incluyendo archivadas y crea con bloqueo por external_id.
+        - Al crear, sin datos de facturación (el backend no los tiene): NIT/CI
+          "0000000" y razón social "S/N". No bloquea su facturación; se
+          corrigen a mano en Odoo.
+        - Al actualizar solo toca nombre, correo y teléfono.
+
+        Devuelve (partner, accion) con accion 'created' | 'updated'."""
+        ext_id = str(p.get('id') or '')
+        if not ext_id:
+            raise UserError('La aseguradora del backend no trae id.')
+        ctx = {'skip_rehalife_sync': True}
+        vals = {
+            'name': p.get('name') or ext_id,
+            'email': p.get('contactEmail') or False,
+            'phone': p.get('contactPhone') or False,
+        }
+
+        existing = buscar_para_crear(
+            self.env, 'res.partner', 'rehalife_external_id', ext_id, 'partner')
+        if existing:
+            existing.with_context(**ctx).write(vals)
+            return existing, 'updated'
+
+        if tipo_nit is None:
+            tipo_nit = self.env['alpha.siat.tipo.documento.identidad'].sudo().search(
+                [('codigo_clasificador', '=', 5), ('active', '=', True)], limit=1
+            )
+        if not tipo_nit:
+            # siat_tipo_documento_identidad_id es required en alpha_siat.
+            raise UserError(
+                'El tipo de documento NIT (código 5) no existe o está inactivo en '
+                'Odoo; la aseguradora "%s" no se creó en Odoo.' % vals['name']
+            )
+        vals.update({
+            'is_aseguradora': True,
+            'is_company': True,
+            'vat': self._NIT_PLACEHOLDER,
+            'siat_tipo_documento_identidad_id': tipo_nit.id,
+            'siat_razon_social_facturacion': 'S/N',
+            'siat_nit_facturacion': self._NIT_PLACEHOLDER,
+            'rehalife_external_id': ext_id,
+            'rehalife_sync_state': 'synced',
+            'rehalife_last_sync': fields.Datetime.now(),
+        })
+        partner = self.sudo().with_context(**ctx).create(vals)
+        return partner, 'created'
+
+    @api.model
+    def _rehalife_obtener_aseguradora(self, provider_external_id):
+        """Aseguradora de una reserva de seguro (Fase 2). Si no está en Odoo
+        la pide al backend y la crea, con un mensaje en su chatter.
+
+        - Backend sin respuesta → UserError (la reserva no se sincroniza, igual
+          que con el paciente; se reintenta desde Next o con la importación).
+        - Backend 404 (borrada) → recordset vacío: la reserva queda de seguro
+          sin aseguradora, como antes, con un warning en el log."""
+        ext_id = str(provider_external_id or '')
+        if not ext_id:
+            return self.browse()
+        aseguradora = buscar_para_crear(
+            self.env, 'res.partner', 'rehalife_external_id', ext_id, 'partner')
+        if aseguradora:
+            return aseguradora
+        try:
+            data = self.env['rehalife.api'].get_insurance_provider_or_none(ext_id)
+        except UserError as e:
+            raise UserError(
+                'No se pudo traer la aseguradora %s desde el backend Rehalife: %s'
+                % (ext_id, e)
+            )
+        if not data:
+            _logger.warning(
+                '[Seguros] La aseguradora %s no existe en el backend (404): la reserva '
+                'queda de seguro sin aseguradora.', ext_id)
+            return self.browse()
+        aseguradora, _accion = self._rehalife_upsert_aseguradora_desde_backend(data)
+        aseguradora.message_post(body=(
+            'Creada automáticamente desde una reserva; revisar datos de facturación.'
+        ))
+        _logger.info('[Seguros] Aseguradora %s creada desde una reserva.', ext_id)
+        return aseguradora
+
+    @api.model
     def sync_insurance_providers_from_backend(self):
         """Importa/actualiza aseguradoras (res.partner con is_aseguradora=True)
         desde el backend Rehalife. Las que no tienen espejo en Odoo se crean
         con NIT placeholder (ver _NIT_PLACEHOLDER) para no romper el
         required=True de vat; el NIT real se corrige a mano en Odoo."""
         providers_data = self.env['rehalife.api'].get_insurance_providers()
-        ctx = {'skip_rehalife_sync': True}
 
-        tipo_nit = self.env['alpha.siat.tipo.documento.identidad'].search(
+        tipo_nit = self.env['alpha.siat.tipo.documento.identidad'].sudo().search(
             [('codigo_clasificador', '=', 5), ('active', '=', True)], limit=1
         )
 
         created = updated = 0
         for p in providers_data:
-            ext_id = p.get('id')
-            if not ext_id:
+            if not p.get('id'):
                 continue
-
-            vals = {
-                'name': p.get('name', ''),
-                'email': p.get('contactEmail') or False,
-                'phone': p.get('contactPhone') or False,
-            }
-
-            existing = self.search(
-                [('rehalife_external_id', '=', ext_id)], limit=1
-            )
-            if existing:
-                existing.with_context(**ctx).write(vals)
+            _partner, accion = self._rehalife_upsert_aseguradora_desde_backend(p, tipo_nit)
+            if accion == 'created':
+                created += 1
+            else:
                 updated += 1
-                continue
-
-            vals.update({
-                'is_aseguradora': True,
-                'is_company': True,
-                'vat': self._NIT_PLACEHOLDER,
-                'siat_tipo_documento_identidad_id': tipo_nit.id if tipo_nit else False,
-                'rehalife_external_id': ext_id,
-            })
-            self.with_context(**ctx).create(vals)
-            created += 1
 
         _logger.info(
             'Rehalife Seguros sync aseguradoras: %d creadas (NIT placeholder '

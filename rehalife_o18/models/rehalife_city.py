@@ -3,6 +3,8 @@ import logging
 from odoo import models, fields, api
 from odoo.exceptions import UserError
 
+from .rehalife_sync_lock import buscar_para_crear
+
 _logger = logging.getLogger(__name__)
 
 
@@ -184,7 +186,10 @@ class RehalifeCity(models.Model):
             ext_id = city_data.get('id')
             if not ext_id:
                 continue
-            existing = self.search([('external_id', '=', ext_id)], limit=1)
+            # Incluye archivadas: external_id es UNIQUE y crear una que ya
+            # estaba archivada rompía toda la sincronización.
+            existing = self.with_context(active_test=False).search(
+                [('external_id', '=', ext_id)], limit=1)
             vals = {
                 'name': city_data.get('name', ''),
                 'description': city_data.get('description', ''),
@@ -201,3 +206,37 @@ class RehalifeCity(models.Model):
                 created += 1
         _logger.info('Rehalife ciudades: %d creadas, %d actualizadas.', created, updated)
         return {'created': created, 'updated': updated}
+
+    @api.model
+    def _rehalife_obtener_ciudad(self, city_external_id):
+        """Ciudad de Odoo para un id del backend; si no está, la trae con
+        GET /cities/{id} y la crea (Fase 2, P2-B). Con bloqueo por
+        external_id para no duplicarla.
+
+        Nunca lanza: devuelve un recordset vacío si no existe en el backend
+        o si el backend no responde (el paciente se guarda sin ciudad y queda
+        anotado en rehalife_sync_error)."""
+        if not city_external_id:
+            return self.browse()
+        ext_id = str(city_external_id)
+        city = buscar_para_crear(self.env, 'rehalife.city', 'external_id', ext_id, 'city')
+        if city:
+            return city
+        try:
+            data = self.env['rehalife.api'].get_city_or_none(ext_id)
+        except UserError as e:
+            _logger.warning('Rehalife: no se pudo traer la ciudad %s del backend: %s', ext_id, e)
+            return self.browse()
+        if not data:
+            _logger.warning('Rehalife: la ciudad %s no existe en el backend.', ext_id)
+            return self.browse()
+        city = self.sudo().create({
+            'name': data.get('name') or ext_id,
+            'description': data.get('description') or '',
+            'active': data.get('status', True),
+            'external_id': ext_id,
+            'rehalife_sync_state': 'synced',
+            'rehalife_last_sync': fields.Datetime.now(),
+        })
+        _logger.info('Rehalife: ciudad %s (%s) creada desde el backend.', city.name, ext_id)
+        return city
