@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'Rehalife',
-    'version': '18.0.1.4.5',
+    'version': '18.0.1.4.6',
     'summary': 'Modulo de gestion ',
     'description': """
         Modulo de integracion con el backend de Rehalife
@@ -34,6 +34,7 @@
             'rehalife_o18/static/src/xml/reservation_screen.xml',
             'rehalife_o18/static/src/js/reservation_payment_check.js',
             'rehalife_o18/static/src/js/reservation_button.js',
+            'rehalife_o18/static/src/js/price_control.js',
         ],
     },
     'installable': True,
